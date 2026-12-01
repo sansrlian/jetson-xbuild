@@ -293,6 +293,11 @@ Like the Renesas RDK's VS Code tasks/launch configs, but as `jxb` commands first
       libraries link liblttng-ust); callback durations per node and topic/timer, publish rates, take latency,
       callbacks in the timelines. Found the detector working on 0.32 s old frames (F83) (2026-11-10)
 - [ ] ROS 2 tracing in container mode (the runtime container needs the user's LTTng socket directory)
+- [x] SAM's dev container as a deployment: profiles `samk`/`samc` (+`-gpu`) run board commands in SAM's image with
+      its devcontainer flags, build on the board inside it; `jxb image fetch/export` with images pinned by their
+      layers (2026-12-01)
+- [ ] Keep an archive of SAM's 2026-09-10 image (`jxb --profile samk image export`) where the team can reach it, or
+      push it to SAM's registry under a permanent tag: the registry dropped its digest
 - [x] pstore after the resets: the second reset's records were overwritten by a third (2026-11-11), which shows the
       same memory-cgroup fault as F79 from another path (F85); jxb now notices resets (SSH keepalives, uptime) and
       `jxb board check` reports crashes (2026-11-12)

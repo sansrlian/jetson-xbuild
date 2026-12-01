@@ -67,5 +67,12 @@ jobs:
             ./jxb --profile "$p" --dry-run trace ros ci --duration 5 > /dev/null
           done
           mkdir -p "$RUNNER_TEMP/ws/src"
+          # profiles that run in a given image (SAM's dev container): source deploy + build on the board, fetch
+          for p in samk-gpu samc; do
+            ./jxb --profile "$p" --dry-run deploy ci --ws "$RUNNER_TEMP/ws" > /dev/null
+            ./jxb --profile "$p" --dry-run launch ci --ws "$RUNNER_TEMP/ws" --no-deploy --monitor --duration 5 \
+              -- demo_nodes_cpp talker.launch.py > /dev/null
+          done
+          ./jxb --profile samc --dry-run image fetch ci > /dev/null
           ./jxb --profile jp721-kilted vscode init -w "$RUNNER_TEMP/ws" --board ci --pkg demo --exe demo
           python3 -c 'import json, sys; [json.load(open(f)) for f in sys.argv[1:]]' vscode/*.code-workspace

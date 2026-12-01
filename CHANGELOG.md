@@ -24,6 +24,21 @@
 - Sysroots pin the L4T driver packages to the boards' 39.2.1, and the exact dependencies of pinned packages (F89):
   NVIDIA's repository serves L4T 39.2.2 and TensorRT 11.4.1 too, so a sysroot built since 2026-11-12 was newer than
   the boards or failed to resolve. A failed resolution now prints apt's unmet dependencies.
+- **SAM's dev container** as the cars run it: profiles `samk`/`samk-gpu` (SAM's image of 2026-09-10, Kilted on
+  Ubuntu 24.04, the Nano campaigns' code) and `samc`/`samc-gpu` (image of 2026-10-10, Lyrical on 26.04). Board
+  commands run in that image with the devcontainer's `docker run` flags; `-gpu` adds `--runtime nvidia`, which the
+  devcontainer lacks. A profile's `[runtime] image` replaces jxb's runtime image: `jxb deploy` copies the
+  workspace's source (by checksum, without timestamps) and builds it on the board inside the image (`[runtime]
+  build`, under the measurement lock); the deployment is also mounted at `/workspaces`, so builds have the same
+  paths on every board.
+- `jxb image fetch BOARD [--from BOARD|FILE]` and `jxb image export BOARD FILE`: a profile's given image from SAM's
+  registry (pinned by digest; the board pulls it, or this host with its login), from another board or from an
+  archive. Images are identified by their layers (`[runtime] layers`), which survive save/load and differ between
+  builds that share a tag; `deploy`, `launch` and `board check` check the board's copy, and recordings note the
+  image in `meta.json`. The registry no longer serves the 2026-09-10 image: its copies on the boards and archives
+  are what is left.
+- `jxb board check` asks flock whether the measurement lock is held: the holder's note outlives a recording whose
+  SSH session was cut, and the lock showed as held when it was free.
 
 ## 1.1.1 (2026-11-12)
 

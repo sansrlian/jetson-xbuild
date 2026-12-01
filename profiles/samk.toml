@@ -1,0 +1,40 @@
+# SAM's dev container as the cars run it, in the version of the Nano campaigns' code (develop 7552ca7f, June 2026):
+# Ubuntu 24.04, ROS 2 Kilted, ONNX Runtime 1.26 with CUDA and TensorRT providers built for sm_87, CUDA 13.0,
+# TensorRT 10.16 runtime libraries (no TensorRT headers). Board commands run in that image with the `docker run`
+# flags of that version's .devcontainer/devcontainer.json: privileged, host network, 2 GB shm, udev and USB; no
+# --ipc host (added later). The workspace is not cross-built: `jxb deploy` copies its source to the board and builds
+# it there, inside the image, with SAM's scripts/build.bash.
+#
+# The devcontainer requests no GPU runtime, so under Docker's default runtime (runc) the container has no CUDA
+# driver and the stack falls back to the CPU: gpu = "none" reproduces the deployment as written, samk-gpu adds
+# --runtime nvidia (campaign V3: 5.3 vs 3.2 cores, lane chain 10 vs 30 Hz on samx).
+#
+# The image: the registry no longer serves this digest (`latest` moved on and the old manifest was removed), so it
+# comes from a board or an archive: jxb --profile samk image fetch BOARD --from OTHER_BOARD|FILE. `layers` identifies
+# it on every machine (see image_layers_sh in jxb).
+inherit = "jp721-kilted"
+name = "samk"
+description = "SAM dev container image 2026-09-10 (Kilted, 24.04), devcontainer flags of 7552ca7f, no GPU runtime"
+
+[deploy]
+container = true
+dir = "samk"   # shared with samk-gpu: one build, two runtimes
+
+[runtime]
+image = "jxb-sam-ros2:k0910"
+layers = "sha256:6f7d662387b796b293b08b9d382ba19db98c49ff95406fbfc3147882b80ea2c8"
+# was sam-dev.cs.hm.edu:5023/sam-dev/ros2@sha256:4bc7b7bdde8ba82758b050ca264ea7c3196e5f9de25a540600a20cd10af49a1d
+gpu = "none"
+ipc = "private"
+# SAM's build (vendor/ then src/, Release); {packages}: one package and its dependencies (jxb deploy --packages)
+build = "bash scripts/build.bash Release {packages}"
+
+[runtime.build_env]
+# 8 GB boards: one package at a time with two compile jobs; 2 packages x 3 jobs ran out of memory (campaign V3)
+COLCON_BUILD_THREADS = "1"
+MAKEFLAGS = "-j2"
+
+[runtime.env]
+# ccache below the deployment directory: kept between the --rm containers and shared by the workspaces there
+CCACHE_DIR = "/workspaces/.ccache"
+CCACHE_BASEDIR = "/workspaces"

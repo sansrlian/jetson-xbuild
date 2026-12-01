@@ -1,0 +1,36 @@
+# SAM's dev container in its current version (image of 2026-10-10: Ubuntu 26.04, ROS 2 Lyrical, the base of SAM's
+# develop branch), with the `docker run` flags of .devcontainer/devcontainer.json: privileged, host network and IPC,
+# 2 GB shm, udev and USB. As in samk, the workspace is built on the board inside the image (`jxb deploy`), and
+# gpu = "none" reproduces the devcontainer as written (no GPU runtime); samc-gpu adds --runtime nvidia.
+# Campaign V3, Appendix A: develop's detector does not run on Orin in this image (its ONNX Runtime CUDA plugin has
+# no sm_87 kernels); for the campaigns' code use samk.
+#
+# The image is pinned by digest in SAM's registry: jxb --profile samc image fetch BOARD (needs `docker login
+# sam-dev.cs.hm.edu:5023` on the board or on this host), or --from OTHER_BOARD|FILE.
+inherit = "jp721-kilted"
+name = "samc"
+description = "SAM dev container image 2026-10-10 (Lyrical, 26.04), devcontainer flags, no GPU runtime"
+
+[board]
+ros_distro = "lyrical"   # the image's /opt/ros
+
+[deploy]
+container = true
+dir = "samc"   # shared with samc-gpu
+
+[runtime]
+image = "jxb-sam-ros2:v3"
+pull = "sam-dev.cs.hm.edu:5023/sam-dev/ros2@sha256:74b0847a0ad87dcc0b4a286d250d609f25156c9c5f37fdacf349089c0b610981"
+layers = "sha256:d304c1634a0432ffb5d646284964b6934f5202724c4ee4bf098764959a3bad38"
+gpu = "none"
+build = "bash scripts/build.bash Release {packages}"
+
+[runtime.build_env]
+COLCON_BUILD_THREADS = "1"
+MAKEFLAGS = "-j2"
+
+[runtime.env]
+CCACHE_DIR = "/workspaces/.ccache"
+CCACHE_BASEDIR = "/workspaces"
+RCUTILS_LOGGING_USE_STDOUT = "1"
+RCUTILS_LOGGING_BUFFERED_STREAM = "0"

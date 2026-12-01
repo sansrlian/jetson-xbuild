@@ -125,6 +125,8 @@ def cmd_launch(p, a) -> None:
     ws = Path(a.ws or Path.cwd()).resolve()
     if not a.no_deploy:
         J.deploy_workspace(p, board, ws, a.packages)
+    elif J.foreign_image(p):   # the measurement must run in the profile's image, not another build under its tag
+        J.check_foreign_image(p, board)
     local, remote = T._new_trace(board, "launch", a.label or _label(ws, a.cmd))
     tools = f"{board.base}/tools"
     board.ssh(f"mkdir -p {q(remote)} {q(tools)}")

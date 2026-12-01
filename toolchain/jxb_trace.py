@@ -206,6 +206,9 @@ def _save(board, p, a, kind: str, local: Path, remote: str, started: str, wall: 
     meta = {"kind": kind, "board": board.name, "host": board.host, "profile": p.name, "ros_distro": p.distro,
             "label": a.label, "command": list(a.cmd), "started": started, "wall_s": round(wall, 3), "rc": rc,
             "clock": clock_offset(board), "jxb": J.version_string(), **extra}
+    rt = J.foreign_image(p)
+    if rt:   # which image the stack ran in, as the profile pins it (deploy and fetch check the board's copy)
+        meta["runtime_image"] = {k: rt[k] for k in ("image", "layers", "pull", "gpu") if k in rt}
     (local / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     summary = analyze(local)
     print(json.dumps(summary, indent=2) if a.json else format_summary(summary))

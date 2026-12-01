@@ -137,6 +137,15 @@ def container_mounts(name: str) -> list[Path]:
 
 # ------------------------------------------------------------------------------------- image/sysroot
 def cmd_image(p: Profile, a) -> None:
+    if a.action in ("fetch", "export"):   # a given image ([runtime] image), e.g. SAM's dev container
+        if not a.name or (a.action == "export") != bool(a.file):
+            fail("usage: jxb image fetch BOARD [--from BOARD|FILE] | jxb image export BOARD FILE")
+        board = Board(a.name, p)
+        if a.action == "fetch":
+            fetch_foreign_image(p, board, a.source)
+        else:
+            export_foreign_image(p, board, Path(a.file).resolve())
+        return
     if a.action == "runtime":   # the board's runtime image (--mode container), built here, loaded on first use
         info(f"runtime image ready: {build_runtime_image(p)}")
         return
@@ -275,6 +284,8 @@ def cmd_exec(p: Profile, a) -> None:
 
 
 def cmd_build(p: Profile, a) -> None:
+    if foreign_image(p):
+        fail(f"{p.name} builds inside its image on the board, not here: jxb --profile {p.name} deploy BOARD")
     if container_cwd(p) == "/home/dev":
         fail(f"{Path.cwd()} is not mounted in {p.container}; run: jxb up --recreate -w <workspace>")
     sys.exit(in_container(p, shlex.join(["cross-colcon-build", *a.args])))
@@ -339,7 +350,8 @@ class Board:
         cfg = {**inv.get("defaults", {}), **inv["boards"][name]}
         self.name, self.cfg, self.p = name, cfg, p
         self.host, self.user = cfg["host"], cfg.get("user", "nvidia")
-        self.base = cfg.get("deploy_dir", f"/home/{self.user}/jxb/{p.name}")
+        # profiles that run the same deployment differently (SAM container with and without GPU) share a directory
+        self.base = cfg.get("deploy_dir", f"/home/{self.user}/jxb/{p.data.get('deploy', {}).get('dir', p.name)}")
         self.target = f"{self.user}@{self.host}"
         # keepalives: a board that resets during a command (F85) fails the command within a minute instead of the
         # connection hanging until TCP gives up
@@ -389,10 +401,10 @@ class Board:
         return res.stdout if capture else res.returncode
 
     def rsync(self, src: str, dest: str, delete: bool = True, exclude: tuple[str, ...] = (),
-              filters: list[str] | None = None) -> None:
+              filters: list[str] | None = None, flags: str = "-az") -> None:
         """filters: rsync --include/--exclude rules, in order (applied after `exclude`)."""
         e = shlex.join(["ssh", *self.ssh_opts])
-        sh(["rsync", "-az", *(["--delete"] if delete else []), *(f"--exclude={x}" for x in exclude),
+        sh(["rsync", flags, *(["--delete"] if delete else []), *(f"--exclude={x}" for x in exclude),
             *(filters or []), "-e", e, src, f"{self.target}:{dest}"])
 
     def codename(self) -> str:
@@ -423,7 +435,9 @@ def cmd_board(p: Profile, a) -> None:
     health = str(board.ssh("cut -d' ' -f1 /proc/uptime; awk '/btime/ {print $2}' /proc/stat; "
                            "ls -l --time-style=+%s /var/lib/systemd/pstore/ 2>/dev/null | awk '/dmesg-ramoops/ {print $6}' "
                            "| sort -n | tail -1 | grep . || echo -; awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; "
-                           "cat ~/jxb/.measure.lock.info 2>/dev/null || echo -", capture=True)).split("\n")
+                           # .info names the holder but outlives a recording whose SSH session was cut: ask flock
+                           "{ flock -n ~/jxb/.measure.lock true 2>/dev/null && echo -; } || "
+                           "cat ~/jxb/.measure.lock.info 2>/dev/null || echo held", capture=True)).split("\n")
     up, btime, crash, avail, holder = (health + ["-"] * 5)[:5]
     print(f"  {jxb_trace.board_health(float(up), int(btime), None if crash == '-' else int(crash))}, "
           f"{int(avail) / 1024:.1f} GB available, measurement lock "
@@ -437,6 +451,12 @@ def cmd_board(p: Profile, a) -> None:
         mism += flag == "DIFF"
         print(f"  {flag} {name:28} board {ver:36} sysroot {sv}")
     print(f"  onnxruntime on board: {extras.strip() or 'missing'}")
+    rt = foreign_image(p)
+    if rt:   # profiles that run in a given image: is it there, and the same build?
+        have, want = board_image_layers(board, rt["image"]), rt.get("layers", "").removeprefix("sha256:")
+        state = ("missing" if not have else "ok" if not want or have == want
+                 else f"DIFFERENT build (layers sha256:{have[:12]}, profile sha256:{want[:12]})")
+        print(f"  image {rt['image']} ({p.name}): {state}")
     if mism:
         fail(f"{mism} package(s) differ between {board.name} and the sysroot")
 
@@ -515,6 +535,196 @@ def uses_container(p: Profile, board: Board) -> bool:
     return p.data["sysroot"].get("codename", "noble") != board.codename()
 
 
+def foreign_image(p: Profile) -> dict | None:
+    """[runtime] of a profile that runs the board commands in a given image instead of jxb's runtime image: SAM's dev
+    container as the cars run it (`docker run` flags of its devcontainer.json), the workspace built inside it on the
+    board. image = tag on the board; gpu = "none" (the devcontainer as written: runc, only NVIDIA_* variables, so
+    no CUDA driver in the container) or "nvidia" (--runtime nvidia: the board's driver libraries mounted).
+    <base> is also mounted at /workspaces (the devcontainer's mount point): a workspace built there has the same
+    absolute paths on every board, so one board's build runs on another after an rsync."""
+    rt = p.data.get("runtime", {})
+    return rt if rt.get("image") else None
+
+
+def foreign_exec(p: Profile, board: "Board", shell: str, tty: bool, name: str | None) -> str:
+    rt = foreign_image(p)
+    base = board.base
+    gpu = "--runtime nvidia " if rt.get("gpu", "none") == "nvidia" else ""
+    # containerEnv/remoteEnv of the devcontainer that both versions have; the rest comes from the profile
+    env = {"NVIDIA_VISIBLE_DEVICES": "all", "NVIDIA_DRIVER_CAPABILITIES": "all",
+           "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp", "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
+           "RCUTILS_COLORIZED_OUTPUT": "1", **rt.get("env", {})}
+    envs = " ".join(f"-e {k}={shlex.quote(str(v))}" for k, v in env.items())
+    vols = " ".join(f'$([ -e {v} ] && echo "-v {v}:{v}")' for v in rt.get("volumes", ["/run/udev", "/dev/bus/usb"]))
+    # extra mounts SRC:DST, SRC relative to <base> (e.g. a library replacing one of the image's, for an A/B test)
+    vols += "".join(f" -v {base}/{m.split(':', 1)[0]}:{m.split(':', 1)[1]}:ro" for m in rt.get("mounts", []))
+    return (f"docker run --rm --init -i{'t' if tty else ''} {f'--name {name} ' if name else ''}{gpu}"
+            f"--privileged --network host {'--ipc host ' if rt.get('ipc', 'host') == 'host' else ''}"
+            f"--shm-size {rt.get('shm_size', '2g')} {vols} {envs} "
+            f"--user $(id -u):$(id -g) -e HOME=/home/dev -v {base}:{base} -v {base}:/workspaces -w {base} "
+            f"{rt['image']} {shell}")
+
+
+def image_layers_sh(tag: str) -> str:
+    """Shell command printing an image's identity: the sha256 of its layer list (RootFS diff IDs), empty when the
+    image is missing. Unlike the image ID and the registry digest it survives docker save/load and a pull by
+    another Docker store, so a board, the registry and an archive file can be compared."""
+    t = shlex.quote(tag)
+    return (f"l=$(docker image inspect -f '{{{{range .RootFS.Layers}}}}{{{{println .}}}}{{{{end}}}}' {t} 2>/dev/null) "
+            "&& printf '%s\\n' \"$l\" | sed '/^$/d' | sha256sum | cut -d' ' -f1; true")
+
+
+def board_image_layers(board: Board, tag: str) -> str:
+    return str(board.ssh(image_layers_sh(tag), capture=True)).strip()
+
+
+def check_foreign_image(p: Profile, board: Board) -> None:
+    """The board has the profile's image (`image` tag) with the profile's layers (`layers`): a tag alone could name
+    another build of the same image, which made earlier measurements incomparable."""
+    rt = foreign_image(p)
+    if DRY_RUN:
+        board.ssh(image_layers_sh(rt["image"]), capture=True)
+        return
+    have = board_image_layers(board, rt["image"])
+    fetch = f"jxb --profile {p.name} image fetch {board.name}"
+    if not have:
+        fail(f"{board.name} has no image {rt['image']}: {fetch} [--from BOARD|FILE]")
+    want = rt.get("layers", "").removeprefix("sha256:")
+    if want and have != want:
+        fail(f"{rt['image']} on {board.name} is another image than {p.name}'s (layers sha256:{have[:12]}, profile "
+             f"sha256:{want[:12]}): {fetch} [--from BOARD|FILE] replaces it")
+
+
+def _verify_loaded(p: Profile, board: Board) -> None:
+    if DRY_RUN:
+        return
+    rt = foreign_image(p)
+    have = board_image_layers(board, rt["image"])
+    want = rt.get("layers", "").removeprefix("sha256:")
+    if not have:
+        fail(f"{rt['image']} is not on {board.name} after loading it")
+    if want and have != want:
+        fail(f"the image loaded on {board.name} has layers sha256:{have[:12]}, {p.name} expects sha256:{want[:12]}: "
+             "the source holds another build")
+    info(f"{board.name}: {rt['image']} ready (layers sha256:{have[:12]})")
+
+
+def fetch_foreign_image(p: Profile, board: Board, source: str | None) -> None:
+    """Put the profile's image on the board, from another board that has it, from an archive (jxb image export),
+    or from the registry reference the profile pins (`pull`, by digest): the board pulls it if it is logged in to
+    the registry, else this host pulls it (its docker login) and streams it over. The board's measurement lock is
+    held while it loads: unpacking 20 GB is load the measurements of others must not see."""
+    rt = foreign_image(p)
+    if not rt:
+        fail(f"{p.name} runs jxb's own runtime image (jxb image runtime), not a given one")
+    tag = rt["image"]
+    load = jxb_trace.locked(board, f"jxb image fetch {tag}", "zstd -d -q | docker load")
+    to_board = ["ssh", *board.ssh_opts, board.target, load]
+    if source and Path(source).is_file():
+        info(f"loading {source} on {board.name}")
+        with open(source, "rb") as f:
+            sh(to_board, stdin=f)
+    elif source and ("/" in source or source.endswith((".zst", ".tar"))):
+        fail(f"{source}: no such file")
+    elif source:
+        other = Board(source, p)
+        if other.target == board.target:
+            fail("source and destination are the same board")
+        want = rt.get("layers", "").removeprefix("sha256:")
+        have = board_image_layers(other, tag) if not DRY_RUN else want
+        if not have:
+            fail(f"{other.name} has no image {tag}")
+        if want and have != want:
+            fail(f"{tag} on {other.name} is another build (layers sha256:{have[:12]}, profile sha256:{want[:12]})")
+        info(f"copying {tag} {other.name} -> {board.name} (compressed, through this host)")
+        save = subprocess.Popen(["ssh", *other.ssh_opts, other.target,
+                                 f"docker save {shlex.quote(tag)} | zstd -T0 -3 -q"],
+                                stdout=subprocess.PIPE) if not DRY_RUN else None
+        sh(to_board, stdin=save.stdout if save else None)
+        if save and save.wait() != 0:
+            fail(f"docker save on {other.name} failed")
+    else:
+        ref = rt.get("pull")
+        if not ref:
+            fail(f"{p.name} names no registry reference (pull): fetch {tag} from a board or a file with --from")
+        q = shlex.quote
+        info(f"{board.name} pulls {ref}")
+        pulled = board.ssh(jxb_trace.locked(board, f"jxb image fetch {tag}",
+                                            f"docker pull -q {q(ref)} >/dev/null && docker tag {q(ref)} {q(tag)}"),
+                           check=False)
+        if pulled != 0:
+            info(f"{board.name} could not pull it (no docker login there?); pulling on this host and streaming it over")
+            sh(["docker", "pull", "--platform", "linux/arm64", ref])
+            sh(["docker", "tag", ref, tag])
+            save = subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE) if not DRY_RUN else None
+            zstd = subprocess.Popen(["zstd", "-T0", "-3", "-q"], stdin=save.stdout,
+                                    stdout=subprocess.PIPE) if save else None
+            sh(to_board, stdin=zstd.stdout if zstd else None)
+            if save and save.wait() != 0:
+                fail(f"docker save {tag} failed on this host")
+    _verify_loaded(p, board)
+
+
+def export_foreign_image(p: Profile, board: Board, path: Path) -> None:
+    """The board's copy of the profile's image as a zstd-compressed docker save archive, for boards and users that
+    can't reach the registry (or when the registry no longer has the pinned digest)."""
+    rt = foreign_image(p)
+    if not rt:
+        fail(f"{p.name} runs jxb's own runtime image, not a given one")
+    check_foreign_image(p, board)
+    info(f"saving {rt['image']} from {board.name} to {path} (compressed on the board)")
+    save = jxb_trace.locked(board, f"jxb image export {rt['image']}",
+                            f"docker save {shlex.quote(rt['image'])} | zstd -T0 -3 -q")
+    if DRY_RUN:
+        sh(["ssh", *board.ssh_opts, board.target, save])
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, "wb") as f:
+        sh(["ssh", *board.ssh_opts, board.target, save], stdout=f)
+    tmp.replace(path)
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            digest.update(chunk)
+    info(f"{path}: {path.stat().st_size >> 20} MB, sha256 {digest.hexdigest()} "
+         f"(load it: jxb --profile {p.name} image fetch BOARD --from {path})")
+
+
+def build_on_board(p: Profile, board: Board, ws: Path, packages: list[str] | None) -> None:
+    """A profile with a given image builds the workspace inside that image on the board ([runtime] build, run in
+    the workspace's root; {packages} = the packages asked for). The board's measurement lock is held: a build is
+    the heaviest load there is."""
+    rt = foreign_image(p)
+    build = rt.get("build")
+    if not build:
+        info(f"{p.name} names no build command ([runtime] build): source copied, nothing built")
+        return
+    cmd = build.replace("{packages}", " ".join(map(shlex.quote, packages or []))).strip()
+    benv = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in rt.get("build_env", {}).items())
+    root = ws_root(p, board, ws)
+    script = board_env_script(p, board, ws) + f"cd {shlex.quote(root)} && {f'export {benv} && ' if benv else ''}{cmd}"
+    info(f"building {ws.name} on {board.name} in {rt['image']}: {cmd}")
+    rc = board.ssh(jxb_trace.locked(board, f"jxb deploy (build {ws.name})",
+                                    board_exec(p, board, script, login=False)), check=False)
+    if rc != 0:
+        fail(f"the build on {board.name} failed ({rc})", rc)
+
+
+def deploy_source(p: Profile, board: Board, ws: Path, packages: list[str] | None) -> None:
+    """Deployment for a profile with a given image: the workspace's source tree to <base>/<ws> (= /workspaces/<ws>
+    in the container), then the build there. By checksum and without the host's timestamps: boards without NTP
+    run in 1970 (F77), and sources from the future would make make rebuild them on every build. The board's
+    build/, install/ and log/ stay."""
+    check_foreign_image(p, board)
+    root = f"{board.base}/{ws.name}"
+    board.ssh(f"mkdir -p {shlex.quote(root)}")
+    info(f"deploy source {ws} -> {board.name}:{root}")
+    board.rsync(f"{ws}/", root, flags="-rlpDcz",
+                exclude=("/.git/", "/build*/", "/install*/", "/log/", "__pycache__/", "/.cache/"))
+    build_on_board(p, board, ws, packages)
+
+
 def runtime_image(p: Profile) -> tuple[str, str]:
     """Tag of the profile's runtime image and the sysroot build it must come from."""
     return f"jxb-rt:{p.name}", json.loads((p.sysroot / ".jxb/info.json").read_text())["built"]
@@ -561,6 +771,9 @@ def ensure_runtime_image(p: Profile, board: Board) -> None:
 
 def prepare_board(p: Profile, board: Board) -> None:
     """What the profile's binaries need on the board besides the deployment: its ROS distro or its runtime image."""
+    if foreign_image(p):
+        check_foreign_image(p, board)
+        return
     if uses_container(p, board):
         ensure_runtime_image(p, board)
     else:
@@ -577,6 +790,8 @@ def board_exec(p: Profile, board: Board, script: str, login: bool = True, tty: b
     shell = shlex.join(["bash", "-lc" if login else "-c", script])
     if not uses_container(p, board):
         return shell
+    if foreign_image(p):
+        return foreign_exec(p, board, shell, tty, name)
     base = board.base
     optional = " ".join(f'$([ -e {path} ] && echo "-v {path}:{path}:ro")'
                         for path in ("/usr/bin/gdbserver", CUDA_GDBSERVER, "/opt/nvidia/nsight-systems"))
@@ -661,6 +876,9 @@ def deploy_workspace(p: Profile, board: Board, ws: Path, packages: list[str] | N
                      files: bool = True) -> None:
     """install-<profile>/ (or only some of its packages) and the workspace's run-time files to <base>/<ws>/, plus
     what the board lacks for the profile (its ROS distro, the runtime image, jxb's runtime extras, libraries)."""
+    if foreign_image(p):   # no cross build: the source goes over and is built in the image on the board
+        deploy_source(p, board, ws, packages)
+        return
     src = ws / f"install-{p.name}"
     if not src.is_dir():
         fail(f"{src} not found; build first (jxb build)")
@@ -731,6 +949,8 @@ def board_runtime_libs(p: Profile, board: Board) -> str:
     (board_lib_dirs) and the shipped system libraries on LD_LIBRARY_PATH. The SDKs come first: a board's own install
     wins over copies shipped before it existed (pylon finds its camera drivers next to its own libraries). No empty
     entry: that would be the current directory."""
+    if foreign_image(p):   # the image brings its own SDKs (ONNX Runtime, pylon, CUDA)
+        return ""
     libs = ([f"{board.base}/runtime{r}/lib" for r in runtime_paths(p)] + board_lib_dirs(p)
             + [f"{board.base}/runtime/syslibs"])
     return f"export LD_LIBRARY_PATH={':'.join(libs)}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}} && "
@@ -749,10 +969,15 @@ def board_launch_args(board: "Board", ws: Path, args: list[str]) -> list[str]:
     return out
 
 
+def ws_root(p: Profile, board: "Board", ws: Path) -> str:
+    """The deployed workspace as the board command sees it (in a foreign image: below /workspaces, see foreign_exec)."""
+    return f"/workspaces/{ws.name}" if foreign_image(p) else f"{board.base}/{ws.name}"
+
+
 def board_ws_env(p: Profile, board: "Board", ws: Path) -> str:
     """Shell prefix with the workspace's environment on the board: WORKSPACE_ROOT (the deployed workspace, where
     launch files find src/ and assets/) and jxb.toml's env / container_env ({ws} = that directory)."""
-    root = f"{board.base}/{ws.name}"
+    root = ws_root(p, board, ws)
     cfg = p.workspace(ws)
     # boards.toml's ros_domain_id keeps the ROS 2 traffic of boards on one network apart; a workspace that must
     # share a domain with the host (hardware in the loop) sets ROS_DOMAIN_ID in its env, which wins
@@ -765,7 +990,7 @@ def board_ws_env(p: Profile, board: "Board", ws: Path) -> str:
 def board_env_script(p: Profile, board: "Board", ws: Path) -> str:
     """Shell prefix that gives a remote command the ROS underlay, the deployed install and jxb's runtime extras."""
     # local_setup: the underlay is sourced explicitly (it may not be the /opt/ros path recorded at build time)
-    setup = f"{board.base}/{ws.name}/install/local_setup.bash"
+    setup = f"{ws_root(p, board, ws)}/install/local_setup.bash"
     return (board_ros_setup(p, board) + f"if [ -f {setup} ]; then source {setup}; fi && "
             + board_runtime_libs(p, board) + board_ws_env(p, board, ws))
 
@@ -993,7 +1218,12 @@ def main() -> None:
                          "mode): container only when the profile's Ubuntu release differs from the board's")
     ap.add_argument("--dry-run", action="store_true")
     sub = ap.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("image"); s.add_argument("action", choices=["build", "runtime"]); s.set_defaults(fn=cmd_image)
+    s = sub.add_parser("image"); s.add_argument("action", choices=["build", "runtime", "fetch", "export"])
+    s.add_argument("name", nargs="?", help="board (fetch, export)")
+    s.add_argument("file", nargs="?", help="archive to write (export)")
+    s.add_argument("--from", dest="source", metavar="BOARD|FILE",
+                   help="fetch: copy from this board or archive instead of the profile's registry reference")
+    s.set_defaults(fn=cmd_image)
     s = sub.add_parser("sysroot"); s.add_argument("action", choices=["build", "info", "rosdeps"])
     s.add_argument("--add", nargs="*", default=[]); s.add_argument("--no-update", action="store_true")
     s.add_argument("-w", "--workspace")

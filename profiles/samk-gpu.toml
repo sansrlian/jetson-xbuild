@@ -1,0 +1,8 @@
+# samk with the NVIDIA runtime (--runtime nvidia): the board's driver libraries are mounted and CUDA works in the
+# container. The configuration campaign V3 recommends for the cars. Shares samk's deployment (one build).
+inherit = "samk"
+name = "samk-gpu"
+description = "SAM dev container image 2026-09-10 (Kilted, 24.04), --runtime nvidia"
+
+[runtime]
+gpu = "nvidia"

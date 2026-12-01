@@ -37,6 +37,21 @@ What is different from the Renesas-style setup:
 | `jp721-lyrical-isaac` | same | Lyrical native (NVIDIA Isaac ROS Buildfarm for 24.04) + Isaac ROS 5.0 | tests pass (incl. Isaac ROS); SAM: all but `oak_camera_package` (no depthai), `localization_package` (tf2 `.hpp`), Pylon |
 | `jp721-lyrical` | same | Lyrical in an Ubuntu 26.04 container (GPU libs from the board) | tests pass; SAM: all but `localization_package` (needs Lyrical tf2 `.hpp`) and Pylon; board-side container not built yet |
 
+**SAM's dev container** (`samk`, `samk-gpu`: the 2026-09-10 image, Kilted on 24.04; `samc`, `samc-gpu`: the
+2026-10-10 image, Lyrical on 26.04): board commands run in SAM's own image with its devcontainer's `docker run`
+flags, as the cars run the stack; the workspace is built on the board inside the image. The `-gpu` variants add
+`--runtime nvidia`, which the devcontainer lacks (without it the stack runs on the CPU).
+
+```bash
+./jxb --profile samk-gpu image fetch BOARD --from nano-lab   # once per board: from a board, an archive or SAM's registry
+cd ~/path/to/sam-ros2
+../jetson-orin-xbuild/jxb --profile samk-gpu deploy BOARD    # copy the source, build it in the image on the board
+../jetson-orin-xbuild/jxb --profile samk-gpu launch BOARD --no-deploy --monitor --duration 60 -- launch/launch.py ...
+```
+
+Images are pinned by their layers, so every board runs the same build. Details:
+[workflows: SAM's dev container](docs/workflows.md#sams-dev-container-profiles-samk-samk-gpu-samc-samc-gpu).
+
 ## Quick start
 
 ```bash

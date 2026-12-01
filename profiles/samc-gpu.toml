@@ -1,0 +1,8 @@
+# samc with the NVIDIA runtime (--runtime nvidia): the board's driver libraries are mounted and CUDA works in the
+# container. Shares samc's deployment (one build).
+inherit = "samc"
+name = "samc-gpu"
+description = "SAM dev container image 2026-10-10 (Lyrical, 26.04), --runtime nvidia"
+
+[runtime]
+gpu = "nvidia"

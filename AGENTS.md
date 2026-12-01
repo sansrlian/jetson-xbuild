@@ -22,7 +22,7 @@ measures it on the boards. Boards stay on stock JetPack 7.2.1; jxb writes only t
 | `toolchain/jxb_perfetto.py`, `jxb_plot.py`, `jxb_vscode.py` | timelines; plots and `compare` (matplotlib, in the dev container); VS Code workspace |
 | `toolchain/bin/`, `toolchain/*.sh`, `toolchain/orin.toolchain.cmake` | cross-build wrappers and CMake toolchain (inside the dev container) |
 | `sysroot/` | sysroot builder (apt, no emulation), package sets, fixups |
-| `profiles/*.toml` | one profile per JetPack × ROS distro: `jp721-jazzy`, `-kilted`, `-lyrical-isaac`, `-lyrical` |
+| `profiles/*.toml` | one profile per JetPack × ROS distro: `jp721-jazzy`, `-kilted`, `-lyrical-isaac`, `-lyrical`; `samk`, `samc` (+`-gpu`): SAM's dev container image, built on the board |
 | `docker/`, `extras/` | the xbuild image; source builds of ONNX Runtime, acados, depthai |
 | `tools/board/` | helpers jxb copies to the board (ftrace, benchmark, rate probe, synthetic camera) |
 | `tests/trace/` | unit tests of the analysis (no board); `tests/run.sh`, `run_on_board.sh`: probe suite of `jxb test` |
