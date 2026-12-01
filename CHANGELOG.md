@@ -21,6 +21,9 @@
   new login, which on the board is a new logind session and cgroup. A deploy now logs in once instead of 15 times and
   takes 4.5 s instead of 8.7 s; a recorded launch once instead of 7 times. `jxb debug` and `jxb gui` still connect
   separately (port and X11 forwarding).
+- Sysroots pin the L4T driver packages to the boards' 39.2.1, and the exact dependencies of pinned packages (F89):
+  NVIDIA's repository serves L4T 39.2.2 and TensorRT 11.4.1 too, so a sysroot built since 2026-11-12 was newer than
+  the boards or failed to resolve. A failed resolution now prints apt's unmet dependencies.
 
 ## 1.1.1 (2026-11-12)
 

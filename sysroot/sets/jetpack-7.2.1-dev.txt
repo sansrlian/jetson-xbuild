@@ -12,5 +12,10 @@ libnvinfer-plugin-dev=10.16.2.10-1+cuda13.2
 libnvonnxparsers-dev=10.16.2.10-1+cuda13.2
 libnvinfer-dispatch-dev=10.16.2.10-1+cuda13.2
 libnvinfer-lean-dev=10.16.2.10-1+cuda13.2
+# exact dependencies of the -dev packages above: the repository also has TensorRT 11.4.1 (JetPack 7.2.2), and apt
+# would pick those headers and then fail on the (= 10.16.2.10) dependency (F89)
+libnvinfer-headers-dev=10.16.2.10-1+cuda13.2
+libnvinfer-safe-headers-dev=10.16.2.10-1+cuda13.2
+libnvinfer-headers-plugin-dev=10.16.2.10-1+cuda13.2
 vpi4-dev=4.1.4
 libnvvpi4=4.1.4

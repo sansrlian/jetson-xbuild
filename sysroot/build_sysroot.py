@@ -110,6 +110,11 @@ Debug::NoLocking "true";
         res = subprocess.run(["apt-get", *args], env=self.env, text=True,
                              stdout=subprocess.PIPE if capture else None)
         if res.returncode != 0:
+            # apt explains unmet dependencies on stdout, which a captured call would swallow
+            lines = (res.stdout or "").splitlines()
+            start = next((i for i, l in enumerate(lines) if "unmet dependencies" in l), max(len(lines) - 30, 0))
+            if capture and lines:
+                print("\n".join(lines[start:]), file=sys.stderr)
             die(f"apt-get {' '.join(args[:3])} ... failed (exit {res.returncode})")
         return res.stdout or ""
 

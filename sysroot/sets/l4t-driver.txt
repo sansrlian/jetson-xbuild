@@ -1,5 +1,9 @@
 # L4T driver user-space (libcuda.so.1, libnvrm*, ...). Only needed so the linker can resolve the
 # dependencies of CUDA/TensorRT/VPI libraries. Extracted only; maintainer scripts never run.
-nvidia-l4t-core
-nvidia-l4t-cuda
-nvidia-l4t-cuda-nvgpu    # Orin uses the nvgpu driver (Thor uses openrm)
+# Pinned to the boards' L4T 39.2.1: the r39.2 repository also serves 39.2.2 (2026-11-12) to boards that keep
+# 39.2.1, and an unpinned sysroot built since then was newer than every board (F89). Exact dependencies are pinned
+# too: apt picks the newest version of an unpinned dependency and then fails on the pinned parent's (= version).
+nvidia-l4t-core=39.2.1-20260806224157
+nvidia-l4t-cuda=39.2.1-20260806224157
+nvidia-l4t-cuda-nvgpu=39.2.1-20260806224157    # Orin uses the nvgpu driver (Thor uses openrm)
+nvidia-l4t-init=39.2.1-20260806224157          # dependency of nvidia-l4t-cuda-nvgpu (= 39.2.1)
