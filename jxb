@@ -78,6 +78,10 @@ def info(msg: str) -> None:
     print(f"\033[36m[jxb]\033[0m {msg}", flush=True)
 
 
+def warn(msg: str) -> None:
+    print(f"\033[33m[jxb] {msg}\033[0m", file=sys.stderr, flush=True)
+
+
 def fail(msg: str, code: int = 1) -> None:
     print(f"\033[31m[jxb] {msg}\033[0m", file=sys.stderr, flush=True)
     sys.exit(code)
@@ -742,6 +746,9 @@ def build_runtime_image(p: Profile) -> str:
             fail(f"{p.sysroot} has no shell for a container: rebuild it with the runtime-base package set "
                  "(jxb sysroot build)")
         info(f"building {tag}: arm64 runtime image from {p.sysroot}")
+        if DRY_RUN:   # tar would run for real and block on the pipe that the printed docker import never reads
+            print(f"+ tar -C {p.sysroot} -c . | docker import --platform linux/arm64 - {tag}")
+            return tag
         tar = subprocess.Popen(["tar", "-C", str(p.sysroot), "-c", "--numeric-owner",
                                 *(f"--exclude={x}" for x in RUNTIME_IMAGE_EXCLUDES), "."], stdout=subprocess.PIPE)
         sh(["docker", "import", "--platform", "linux/arm64", "--change", f"LABEL jxb.profile={p.name}",
@@ -812,6 +819,34 @@ find "$@" -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \) -print0 2>/
     [ "$(head -c4 "$f" 2>/dev/null | tr -d "\177")" = ELF ] || continue
     ldd "$f" 2>/dev/null | awk "/not found/ {print \"MISSING \" \$1}"
   done' sh | sort -u"""
+
+# Prints "OFFPATH <name>" for the libraries below $1 that are in no directory on LD_LIBRARY_PATH, and
+# "NEEDS <file> <soname>" for every ELF file naming one of them that ldd cannot resolve. Only files that contain such
+# a name are given to ldd, so a deployment without stray libraries costs one find.
+OFFPATH_LIBS_SH = r"""cands=$(find "$1" \( -type f -o -type l \) -name 'lib*.so*' -printf '%h %f\n' 2>/dev/null |
+  while read -r d f; do case ":$LD_LIBRARY_PATH:" in *":$d:"*) ;; *) echo "$f";; esac; done | sort -u)
+[ -n "$cands" ] || exit 0
+printf 'OFFPATH %s\n' $cands
+grep -rlaF $(printf -- '-e %s ' $cands) "$1" 2>/dev/null | while read -r f; do
+  [ "$(head -c4 "$f" 2>/dev/null | tr -d '\177')" = ELF ] || continue
+  ldd "$f" 2>/dev/null | awk -v f="$f" '/not found/ {print "NEEDS", f, $1}'
+done; true"""
+
+
+def check_library_path(p: Profile, board: Board, env: str, install: str) -> None:
+    """Programs of the deployment that need a library the deployment has, but in a directory the loader never
+    searches: a package that installs a shared library beside its programs (lib/<pkg>/) without an RPATH. Only the
+    packages' lib/ are on the library path. colcon's --symlink-install hides this on the build machine (the build
+    tree's binaries keep their RPATH), and Lyrical's ament builds untyped add_library() targets shared (F90)."""
+    out = str(board.ssh(board_exec(p, board, env + f"set -- {shlex.quote(install)}; " + OFFPATH_LIBS_SH,
+                                   login=False), capture=True))
+    off = {l.split()[1] for l in out.splitlines() if l.startswith("OFFPATH ")}
+    for line in out.splitlines():
+        parts = line.split()
+        if parts[:1] == ["NEEDS"] and len(parts) == 3 and parts[2] in off:
+            warn(f"{os.path.relpath(parts[1], install)} will not start: it needs {parts[2]}, which its package "
+                 "installs outside lib/, where the loader never looks. Fix the package: install the library to "
+                 "lib/ or build it STATIC (F90)")
 
 
 def ensure_board_libs(p: Profile, board: Board, env: str, dirs: list[str]) -> None:
@@ -926,6 +961,7 @@ def deploy_workspace(p: Profile, board: Board, ws: Path, packages: list[str] | N
         info(f"deploy runtime {r} -> {board.name}:{rdest}")
         board.rsync(f"{p.sysroot / r.lstrip('/')}/", rdest)
     ensure_board_libs(p, board, board_env_script(p, board, ws), [dest, f"{board.base}/runtime"])
+    check_library_path(p, board, board_env_script(p, board, ws), dest)
 
 
 def cmd_deploy(p: Profile, a) -> None:

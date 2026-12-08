@@ -5,3 +5,15 @@ ros-lyrical-isaac-ros-tensor-rt
 ros-lyrical-isaac-ros-dnn-image-encoder
 ros-lyrical-isaac-ros-yolov8
 ros-lyrical-cuda-buffer
+# Isaac ROS's TensorRT node depends on the `tensorrt` metapackage without a version. Since 2026-11-12 the r39.2
+# repository also serves TensorRT 11.4.1 (CUDA 13.4), which apt then picks and cannot combine with JetPack 7.2.1's
+# 10.16 (F89): the metapackage and the exact dependencies it adds beyond jetpack-7.2.1-dev are pinned to the board's.
+tensorrt=10.16.2.10-1+cuda13.2
+libnvinfer-bin=10.16.2.10-1+cuda13.2
+libnvinfer-vc-plugin-dev=10.16.2.10-1+cuda13.2
+libnvinfer-vc-plugin10=10.16.2.10-1+cuda13.2
+libnvinfer-headers-python-plugin-dev=10.16.2.10-1+cuda13.2
+python3-libnvinfer=10.16.2.10-1+cuda13.2
+python3-libnvinfer-dev=10.16.2.10-1+cuda13.2
+python3-libnvinfer-dispatch=10.16.2.10-1+cuda13.2
+python3-libnvinfer-lean=10.16.2.10-1+cuda13.2

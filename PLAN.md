@@ -296,6 +296,9 @@ Like the Renesas RDK's VS Code tasks/launch configs, but as `jxb` commands first
 - [x] SAM's dev container as a deployment: profiles `samk`/`samc` (+`-gpu`) run board commands in SAM's image with
       its devcontainer flags, build on the board inside it; `jxb image fetch/export` with images pinned by their
       layers (2026-12-01)
+- [x] SAM develop (Lyrical) natively on samx with `jp721-lyrical-isaac`: sysroot fixed (F91), all packages build,
+      library-path checks (F90) (2026-12-08)
+- [ ] SAM: merge the three deployment fixes (`ekf_core` and `overtaking_library` STATIC, `ORT_CUDA_PLUGIN_PATH`)
 - [ ] Keep an archive of SAM's 2026-09-10 image (`jxb --profile samk image export`) where the team can reach it, or
       push it to SAM's registry under a permanent tag: the registry dropped its digest
 - [x] pstore after the resets: the second reset's records were overwritten by a third (2026-11-11), which shows the

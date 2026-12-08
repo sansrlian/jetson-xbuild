@@ -37,6 +37,14 @@
   builds that share a tag; `deploy`, `launch` and `board check` check the board's copy, and recordings note the
   image in `meta.json`. The registry no longer serves the 2026-09-10 image: its copies on the boards and archives
   are what is left.
+- **SAM develop on ROS 2 Lyrical** (`jp721-lyrical-isaac`, natively on the boards): the Lyrical + Isaac sysroot
+  resolves again (TensorRT pinned to 10.16 against Isaac ROS's unversioned `tensorrt` dependency, F91) and carries
+  pylon; SAM develop builds all 31 packages and runs on samx with the Basler camera and the detector on the GPU,
+  with three fixes to SAM's code (F55, F90).
+- `jxb deploy` warns about programs that need a library of the deployment the loader cannot reach (a package that
+  installs a shared library beside its programs, without an RPATH), and `jxb-elfcheck` reports it: before, both
+  counted any directory with a `.so` in it as a library directory (F90).
+- `--dry-run` no longer hangs when a command would build the runtime image (`tar` of the sysroot ran for real).
 - `jxb board check` asks flock whether the measurement lock is held: the holder's note outlives a recording whose
   SSH session was cut, and the lock showed as held when it was free.
 

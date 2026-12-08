@@ -34,7 +34,7 @@ What is different from the Renesas-style setup:
 |---|---|---|---|
 | `jp721-jazzy` | JetPack 7.2.1 (L4T 39.2.1, Ubuntu 24.04, CUDA 13.2, TensorRT 10.16) | Jazzy (native) | tests pass; SAM: all but 2 packages (they need Kilted APIs) |
 | `jp721-kilted` | same | Kilted (native, Tier-1 on 24.04) | tests pass; SAM: all packages except `pylon_camera_package` (Basler SDK) |
-| `jp721-lyrical-isaac` | same | Lyrical native (NVIDIA Isaac ROS Buildfarm for 24.04) + Isaac ROS 5.0 | tests pass (incl. Isaac ROS); SAM: all but `oak_camera_package` (no depthai), `localization_package` (tf2 `.hpp`), Pylon |
+| `jp721-lyrical-isaac` | same | Lyrical native (NVIDIA Isaac ROS Buildfarm for 24.04) + Isaac ROS 5.0 | tests pass (incl. Isaac ROS); SAM develop (Lyrical): all 31 packages incl. Pylon; runs on the Nano with three SAM fixes (see workflows) |
 | `jp721-lyrical` | same | Lyrical in an Ubuntu 26.04 container (GPU libs from the board) | tests pass; SAM: all but `localization_package` (needs Lyrical tf2 `.hpp`) and Pylon; board-side container not built yet |
 
 **SAM's dev container** (`samk`, `samk-gpu`: the 2026-09-10 image, Kilted on 24.04; `samc`, `samc-gpu`: the

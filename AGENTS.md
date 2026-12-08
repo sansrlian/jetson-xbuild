@@ -10,7 +10,7 @@ ROS 2 / CUDA / TensorRT software for NVIDIA Jetson Orin on an x86_64 PC, deploys
 measures it on the boards. Boards stay on stock JetPack 7.2.1; jxb writes only to `~/jxb/` on them.
 
 - Version: `./jxb --version`; changes: [CHANGELOG.md](CHANGELOG.md).
-- Open work: [PLAN.md](PLAN.md); what was learned and measured: [docs/findings.md](docs/findings.md) (F1-F89).
+- Open work: [PLAN.md](PLAN.md); what was learned and measured: [docs/findings.md](docs/findings.md) (F1-F92).
 
 ## Map
 
@@ -105,4 +105,5 @@ RT and standard; nano-lab three resets in eight days, samx once right after a st
 | `ros2 launch` in a background job ignores Ctrl-C | SIGINT is inherited as ignored; jxb resets it before exec (F69) |
 | A rate probe reports less than the publisher sends | large messages cost the probe their transport; probe a small companion topic (F70) |
 | `pylon_camera_package`: `Pylon_DIR-NOTFOUND` | Basler's pylon isn't in the sysroot: its arm64 `.deb` goes into `.work/extras/pylon/` (the user downloads it: licence), then `jxb sysroot build`; a board with the camera installs pylon as root once (F86) |
+| `error while loading shared libraries: libX.so` for a library the deployment has (in `lib/<pkg>/`) | the package installs a shared library beside its programs without an RPATH; only `lib/` is on the library path, and `--symlink-install` hides it on the build machine; `jxb deploy` warns, `jxb-elfcheck` reports it; fix the package (STATIC or install to `lib/`) (F90) |
 | `(eval):1: no matches found` in an agent shell | the agent's shell treats unmatched globs as errors; use `find` or quote |

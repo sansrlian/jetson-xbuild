@@ -3,7 +3,7 @@
 
 For every ELF file under the given paths: aarch64 machine type, the board's dynamic loader, no build-host
 paths in RUNPATH/RPATH, and every DT_NEEDED library resolvable the way the board will resolve it (RUNPATH,
-the install tree's lib dirs, which the ROS setup scripts put on LD_LIBRARY_PATH, and the sysroot's linker paths),
+the install tree's lib/ dirs, which the ROS setup scripts put on LD_LIBRARY_PATH, and the sysroot's linker paths),
 and every required symbol version (GLIBC_*, GLIBCXX_*, ...) defined by the library it resolves to. The last check
 catches code that compiled against the cross compiler's own libc/libstdc++ instead of the board's.
 """
@@ -105,8 +105,13 @@ def main() -> int:
         for p in ([root] if root.is_file() else root.rglob("*")):
             if p.is_file() and not p.is_symlink() and is_elf(p):
                 files.append(p)
-    tree_libdirs = sorted({p.parent for p in files if ".so" in p.name}
-                          | {d for r in a.paths if r.is_dir() for d in r.rglob("lib") if d.is_dir()})
+    # Only the packages' lib/ dirs are on the library path at run time (ament's environment hook adds <prefix>/lib).
+    # A library elsewhere in the tree (lib/<pkg>/ beside the programs) is found only through a RUNPATH; colcon's
+    # --symlink-install hides a missing one, because the build tree's binaries keep theirs.
+    tree_libdirs = sorted({d for r in a.paths if r.is_dir() for d in [r, *r.rglob("lib")]
+                           if d.is_dir() and d.name == "lib"})
+    elsewhere = {q.name: q.parent for r in a.paths if r.is_dir() for q in r.rglob("*.so*")
+                 if q.parent not in tree_libdirs}
     problems = 0
     for p in sorted(files):
         e = readelf(p)
@@ -126,6 +131,10 @@ def main() -> int:
                 issues.append(f"absolute DT_NEEDED {lib}")
                 continue
             found = next((d / lib for d in search if (d / lib).exists()), None)
+            if found is None and lib in elsewhere:
+                issues.append(f"{lib} is in {elsewhere[lib]}, which is not on the library path at run time "
+                              "(install it to lib/, build it static, or give the program an RPATH)")
+                continue
             if found is None:
                 issues.append(f"unresolved {lib}")
                 continue
