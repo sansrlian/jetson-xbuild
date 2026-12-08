@@ -59,6 +59,9 @@
   `--ros-trace` adds the jitter of every timer (intervals against its period: late runs, periods without a run)
   and of every publisher; the rate probe now reports each message's interval (`dt_us`), and the report shows their
   jitter and late intervals. `trace compare` shows each recording's share of outliers (F94).
+- **Significance in `jxb trace compare`:** under each distribution, every recording against the first: the change
+  of p50 and p99 with 95 % bootstrap intervals, Cliff's delta and a Mann-Whitney p. The analysis keeps the raw
+  values of every distribution for this in `samples.json.gz` beside `summary.json`.
 
 ## 1.1.1 (2026-11-12)
 

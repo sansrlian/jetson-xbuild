@@ -28,9 +28,11 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import bisect
+import gzip
 import json
 import math
 import os
+import random
 import re
 import shlex
 import sqlite3
@@ -272,13 +274,15 @@ def nsys_summary(db: Path, top: int = 12) -> dict:
                  "max_us": round(mx / 1e3, 2)} for n, c, tot, mx in con.execute(sql)]
 
     def with_dists(rows: list[dict], sql: str) -> list[dict]:
-        """Adds the duration distribution (us) of each row; sql selects (name, duration in ns) WHERE name IN ({})."""
+        """Adds the duration distribution (us) of each row, with the samples; sql selects (name, start in ns,
+        duration in ns) WHERE name IN ({})."""
         if rows:
-            durs: dict[str, list[float]] = defaultdict(list)
-            for n, ns in con.execute(sql.format(",".join("?" * len(rows))), [r["name"] for r in rows]):
-                durs[n].append(ns / 1e3)
+            durs: dict[str, list[tuple[float, float]]] = defaultdict(list)
+            for n, start, ns in con.execute(sql.format(",".join("?" * len(rows))), [r["name"] for r in rows]):
+                durs[n].append((start / 1e9, ns / 1e3))
             for r in rows:
-                r["dist"] = distribution(durs.get(r["name"], []), "us")
+                pts = sorted(durs.get(r["name"], []))
+                r["dist"] = keep(distribution((x for _, x in pts), "us"), pts, "nsys")
         return rows
 
     out: dict = {"errors": []}
@@ -305,8 +309,8 @@ def nsys_summary(db: Path, top: int = 12) -> dict:
             for k in ks:
                 k["pct"] = round(100 * k["total_ms"] / total, 1) if total else 0.0
             busy = _union_ns(con.execute(f"SELECT start, end FROM {K} ORDER BY start"))
-            with_dists(ks[:top], f"SELECT s.value, k.end - k.start FROM {K} k JOIN StringIds s ON s.id = k.{name} "
-                                 "WHERE s.value IN ({})")
+            with_dists(ks[:top], f"SELECT s.value, k.start, k.end - k.start FROM {K} k "
+                                 f"JOIN StringIds s ON s.id = k.{name} WHERE s.value IN ({{}})")
             return {"kernel_launches": sum(k["count"] for k in ks), "kernel_time_ms": round(total, 3),
                     "busy_ms": round(busy / 1e6, 3),
                     "busy_pct": round(100 * busy / (t1 - t0), 1) if t1 > t0 else None, "top_kernels": ks[:top]}
@@ -323,7 +327,8 @@ def nsys_summary(db: Path, top: int = 12) -> dict:
         section("cuda_api", lambda: with_dists(grouped(
             f"SELECT s.value, count(*), sum(r.end - r.start), max(r.end - r.start) FROM {R} r "
             f"JOIN StringIds s ON s.id = r.nameId GROUP BY r.nameId ORDER BY 3 DESC LIMIT {top}"),
-            f"SELECT s.value, r.end - r.start FROM {R} r JOIN StringIds s ON s.id = r.nameId WHERE s.value IN ({{}})"))
+            f"SELECT s.value, r.start, r.end - r.start FROM {R} r JOIN StringIds s ON s.id = r.nameId "
+            "WHERE s.value IN ({})"))
     N = "NVTX_EVENTS"
     if N in tables:
         def nvtx() -> list[dict]:
@@ -334,14 +339,15 @@ def nsys_summary(db: Path, top: int = 12) -> dict:
             return with_dists(
                 grouped(f"SELECT {name} AS label, count(*), sum(n.end - n.start), max(n.end - n.start) "
                         f"FROM {N} n {join} WHERE n.end > n.start GROUP BY label ORDER BY 3 DESC LIMIT {top}"),
-                f"SELECT {name}, n.end - n.start FROM {N} n {join} WHERE n.end > n.start AND {name} IN ({{}})")
+                f"SELECT {name}, n.start, n.end - n.start FROM {N} n {join} WHERE n.end > n.start AND {name} IN ({{}})")
         section("nvtx", nvtx)
     O = "OSRT_API"
     if O in tables:
         section("os_runtime", lambda: with_dists(grouped(
             f"SELECT s.value, count(*), sum(o.end - o.start), max(o.end - o.start) FROM {O} o "
             f"JOIN StringIds s ON s.id = o.nameId GROUP BY o.nameId ORDER BY 3 DESC LIMIT {top}"),
-            f"SELECT s.value, o.end - o.start FROM {O} o JOIN StringIds s ON s.id = o.nameId WHERE s.value IN ({{}})"))
+            f"SELECT s.value, o.start, o.end - o.start FROM {O} o JOIN StringIds s ON s.id = o.nameId "
+            "WHERE s.value IN ({})"))
     if "SAMPLING_CALLCHAINS" in tables:   # leaf functions of the CPU samples (--sample process-tree)
         section("cpu_samples", lambda: [
             {"function": f, "samples": n} for f, n in con.execute(
@@ -632,22 +638,49 @@ def tail_summary(series: list[tuple[float, float]], below: float | None = None) 
                        "max": _sig(steady[-1])} if steady else None}
 
 
+SAMPLE_CLOCKS = ("board", "ftrace", "nsys")
+
+
+def keep(d: dict | None, pts, clock: str | None) -> dict | None:
+    """Attaches a distribution's raw values, [(t in s, value)] in time order, for samples.json.gz (analyze(); the
+    analysis image's statistics, change points and tail fits need them, the histogram is not enough); to_json leaves
+    keys that start with "_" out. clock, the clock of t, which jxb_frames.py maps to this host's: "board" (the
+    board's wall clock), "ftrace" (the kernel trace's, seconds since boot), "nsys" (since the nsys session's start);
+    None: the values have no times of their own. Non-finite values are left out, like in the distribution."""
+    if d is not None:
+        pts = [(t, v) for t, v in pts if math.isfinite(v)]
+        d["_samples"] = {"clock": clock, "t": [round(t, 6) for t, _ in pts] if clock else None,
+                         "v": [_sig(v, 6) for _, v in pts]}
+    return d
+
+
+def public(obj):
+    """obj without the keys that start with "_" (the raw values keep() attached), at any depth."""
+    if isinstance(obj, dict):
+        return {k: public(v) for k, v in obj.items() if not (isinstance(k, str) and k.startswith("_"))}
+    if isinstance(obj, list):
+        return [public(v) for v in obj]
+    return obj
+
+
 def gaps_ms(times: list[float]) -> list[float]:
     """The intervals in ms between event times in s (sorted first)."""
     times = sorted(times)
     return [(b - a) * 1e3 for a, b in zip(times, times[1:])]
 
 
-def jitter_summary(gaps: list[float], period_ms: float | None = None) -> dict | None:
+def jitter_summary(gaps: list[float], period_ms: float | None = None, times: list[float] | None = None,
+                   clock: str | None = None) -> dict | None:
     """Intervals between events (ms) as a distribution, against the nominal period (a timer's) or, without one,
     their median. late: intervals longer than 1.5 periods; missed (nominal period only): the periods without an
     event, from the time span and the number of events. A timer that runs late and then on schedule again misses
     nothing, and messages delivered in bursts (at the rate probe: 2.6-18.5 ms for 10 ms, F94) are late without being
     lost, so missed doesn't count late intervals. jitter: the intervals' standard deviation, spread: p99 - p1. None
-    for fewer than 2 intervals."""
+    for fewer than 2 intervals. times (each interval's end) and clock keep the intervals as samples."""
     d = distribution(gaps, "ms") if len(gaps) >= 2 else None
     if d is None:
         return None
+    keep(d, zip(times if times is not None else [0.0] * len(gaps), gaps), clock if times is not None else None)
     period = period_ms or d["p50"]
     late = sum(g > 1.5 * period for g in gaps) if period > 0 else 0
     return {"period_ms": _sig(period), "nominal": bool(period_ms), "late": late,
@@ -1021,13 +1054,89 @@ def compare_selection(idx: list[dict[str, dict]], patterns: list[str] | None = N
     return chosen, len(names) - len(chosen), len(every) - len(names)
 
 
-def format_compare(sums: list[dict], labels: list[str], patterns: list[str] | None = None) -> list[str]:
+BOOT_REPS = 2000
+
+
+def quantile_boot(v: list[float], q: float, rng, reps: int = BOOT_REPS) -> list[float]:
+    """Bootstrap replicates of the nearest-rank quantile (_pct) of the sorted values v. The r-th smallest of n values
+    drawn with replacement is v[floor(U * n)], U the r-th smallest of n uniform numbers, which is Beta(r, n + 1 - r)
+    distributed: one random number per replicate instead of a resample of n values, the same distribution."""
+    n = len(v)
+    r = min(n, int(q * n) + 1)
+    return [v[min(n - 1, int(rng.betavariate(r, n + 1 - r) * n))] for _ in range(reps)]
+
+
+def mann_whitney(a: list[float], b: list[float]) -> tuple[float, float]:
+    """Two-sided Mann-Whitney U test of b against a (normal approximation with tie and continuity correction): its
+    p-value, and Cliff's delta P(b > a) - P(b < a), from -1 (b always smaller) over 0 to +1 (always larger)."""
+    n1, n2 = len(a), len(b)
+    n = n1 + n2
+    pooled = sorted([(x, 0) for x in a] + [(x, 1) for x in b])
+    rank_b = ties = 0.0
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and pooled[j + 1][0] == pooled[i][0]:
+            j += 1
+        t = j - i + 1
+        ties += t ** 3 - t
+        rank_b += (i + j + 2) / 2 * sum(g for _, g in pooled[i:j + 1])   # tied values share their mean rank
+        i = j + 1
+    u = rank_b - n2 * (n2 + 1) / 2   # pairs with b > a, ties as halves
+    sd = math.sqrt(n1 * n2 / 12 * ((n + 1) - ties / (n * (n - 1)))) if n > 1 else 0.0
+    p = math.erfc(max(0.0, abs(u - n1 * n2 / 2) - 0.5) / sd / math.sqrt(2)) if sd > 0 else 1.0
+    return p, 2 * u / (n1 * n2) - 1
+
+
+def significance(a: list[float], b: list[float], seed: int = 1) -> dict | None:
+    """How b's values differ from a's: the change of p50 and p99 with 95 % bootstrap intervals (relative, or in the
+    unit where a's quantile can be 0), the Mann-Whitney p-value and Cliff's delta. p99 needs 100 values of each.
+    Both assume independent values: successive latencies of one run are correlated, which makes the intervals too
+    narrow and p too small; they don't replace a second run. None below 10 values."""
+    if min(len(a), len(b)) < 10:
+        return None
+    rng = random.Random(seed)
+    a, b = sorted(a), sorted(b)
+    out: dict = {"n": [len(a), len(b)]}
+    for key, q in (("p50", 0.5), ("p99", 0.99)):
+        if q > 0.5 and min(len(a), len(b)) < 100:
+            continue
+        ra, rb = quantile_boot(a, q, rng), quantile_boot(b, q, rng)
+        rel = all(x > 0 for x in ra) and _pct(a, q) > 0
+        diffs = sorted((y / x - 1) * 100 if rel else y - x for x, y in zip(ra, rb))
+        est = (_pct(b, q) / _pct(a, q) - 1) * 100 if rel else _pct(b, q) - _pct(a, q)
+        out[key] = {"change": _sig(est, 3), "lo": _sig(_pct(diffs, 0.025), 3), "hi": _sig(_pct(diffs, 0.975), 3),
+                    "relative": rel}
+    out["p"], out["delta"] = mann_whitney(a, b)
+    out["p"], out["delta"] = _sig(out["p"], 2), round(out["delta"], 3)
+    return out
+
+
+def _change(c: dict, unit: str | None) -> str:
+    sign = lambda v: f"{v:+.3g}"   # noqa: E731
+    suffix = " %" if c["relative"] else (f" {unit}" if unit else "")
+    return f"{sign(c['change'])}{suffix} ({sign(c['lo'])} to {sign(c['hi'])})"
+
+
+def format_significance(sig: dict, label: str, ref: str, unit: str | None) -> str:
+    parts = [f"{k} {_change(sig[k], unit)}" for k in ("p50", "p99") if k in sig]
+    p = "p < 0.001" if sig["p"] < 0.001 else f"p = {sig['p']:.2g}"
+    return f"  {label} vs {ref}: {', '.join(parts)}, Cliff's delta {sig['delta']:+.2f}, {p}"
+
+
+def format_compare(sums: list[dict], labels: list[str], patterns: list[str] | None = None,
+                   samples: list[dict[str, dict]] | None = None) -> list[str]:
     """The distributions of several recordings side by side (compare_selection): per distribution one row per
-    recording, all on one axis."""
+    recording, all on one axis; with the recordings' samples (load_samples) each one's difference from the first
+    (significance())."""
     idx = [distributions(s) for s in sums]
     chosen, rest, single = compare_selection(idx, patterns)
     lines = [f"distributions of {len(sums)} recordings, one axis per distribution (p50 etc. in its unit; out%: "
              "outliers, for rates seconds below 90 % of the median):"]
+    if samples:
+        lines.append("each against the first: p50 and p99 change with 95 % bootstrap intervals, Cliff's delta "
+                     "(-1..+1: how often larger), Mann-Whitney p; successive values of a run are correlated, so the "
+                     "intervals are too narrow and p too small: repeat a run before trusting a small change")
     for name in chosen:
         ds = [i.get(name) for i in idx]
         unit = next((d.get("unit") for d in ds if d), None)
@@ -1037,6 +1146,11 @@ def format_compare(sums: list[dict], labels: list[str], patterns: list[str] | No
                              for lb, d in zip(labels, ds)],
                             ["recording", "n", "mean", "p50", "p95", "p99", "max", "out%"], [], unit,
                             zero=unit == "Hz", align="lrrrrrrr")
+        ref = (samples or [{}])[0].get(name)
+        for lb, smp in zip(labels[1:], (samples or [])[1:]):
+            sig = significance(ref["v"], smp[name]["v"]) if ref and name in smp else None
+            if sig:
+                lines.append(format_significance(sig, lb, labels[0], unit))
     if not chosen:
         lines.append(f"  none{' matches ' + ' '.join(patterns) if patterns else ''}")
     if rest and patterns is None:
@@ -1050,7 +1164,8 @@ def to_json(obj) -> str:
     """JSON with an indent of 2, lists of numbers on one line (histogram counts, time series points). Only lists
     spread over lines are joined: a newline inside a JSON string is escaped, so strings stay as they are."""
     return re.sub(r"\[\n\s+([-0-9.eE+,\s]+?)\n\s*\]",
-                  lambda m: "[" + ", ".join(x.strip() for x in m[1].split(",")) + "]", json.dumps(obj, indent=2))
+                  lambda m: "[" + ", ".join(x.strip() for x in m[1].split(",")) + "]",
+                  json.dumps(public(obj), indent=2))
 
 
 class SchedStats:
@@ -1072,10 +1187,10 @@ class SchedStats:
         self.switches: dict[int, int] = defaultdict(int)
         self.preempted: dict[int, int] = defaultdict(int)
         self.woken: dict[int, float] = {}
-        self.lat: dict[int, list[float]] = defaultdict(list)
+        self.lat: dict[int, list[tuple[float, float]]] = defaultdict(list)   # pid -> (switch-in time, latency s)
         self.irq_open: dict[tuple[int, str], float] = {}
         self.irqs: dict[str, list] = defaultdict(lambda: [0, 0.0, 0.0])   # name -> [count, total s, max s]
-        self.irq_times: dict[str, list[float]] = defaultdict(list)          # name -> handler durations (s)
+        self.irq_times: dict[str, list[tuple[float, float]]] = defaultdict(list)   # name -> (start, duration s)
         self.events: dict[str, int] = defaultdict(int)
         self.ctxsw = 0
 
@@ -1126,7 +1241,7 @@ class SchedStats:
             self.switches[nxt] += 1
             woken = self.woken.pop(nxt, None)
             if woken is not None:
-                self.lat[nxt].append(ts - woken)
+                self.lat[nxt].append((ts, ts - woken))
 
     def _irq(self, ts, cpu, name, key, entry: bool) -> None:
         if entry:
@@ -1140,7 +1255,7 @@ class SchedStats:
             st[0] += 1
             st[1] += ts - start
             st[2] = max(st[2], ts - start)
-            self.irq_times[name].append(ts - start)
+            self.irq_times[name].append((start, ts - start))
 
     def summary(self, top: int = 15) -> dict:
         span = (self.t1 - self.t0) if self.t0 is not None else 0.0
@@ -1154,14 +1269,14 @@ class SchedStats:
                           "cpu_ms": round(t * 1e3, 3), "cpu_pct": round(100 * t / span, 2) if span else 0.0,
                           "switches": self.switches.get(pid, 0), "preempted": self.preempted.get(pid, 0),
                           # wakeup latency: sched_wakeup -> switched in
-                          "wakeup_us": distribution((round(x * 1e6, 3) for x in self.lat.get(pid, [])), "us")})
+                          "wakeup_us": self._us(self.lat.get(pid, []))})
         procs: dict[int, float] = defaultdict(float)
         label: dict[int, str] = {}   # process name: its main thread's, else its busiest thread's
         for pid, t in sorted(run.items(), key=lambda kv: -kv[1]):
             tg = self.tgid.get(pid, pid)
             procs[tg] += t
             label.setdefault(tg, self.comm.get(tg) or self.comm.get(pid, "?"))
-        worst = sorted(((max(v), pid) for pid, v in self.lat.items() if v), reverse=True)[:top]
+        worst = sorted(((max(x for _, x in v), pid) for pid, v in self.lat.items() if v), reverse=True)[:top]
         return {
             "span_s": round(span, 6),
             "events": dict(self.events),
@@ -1174,12 +1289,18 @@ class SchedStats:
                               for tg, t in sorted(procs.items(), key=lambda kv: -kv[1])[:top]],
             "worst_wakeup_latency_us": [{"pid": pid, "comm": self.comm.get(pid, "?"), "max": round(m * 1e6, 1)}
                                         for m, pid in worst],
-            # all tasks; to the ns: the differences of board times (~1e6 s) carry float noise of ~0.2 ns
-            "wakeup_us": distribution((round(x * 1e6, 3) for v in self.lat.values() for x in v), "us"),
+            "wakeup_us": self._us(sorted(p for v in self.lat.values() for p in v)),   # all tasks
             "irqs": [{"name": n, "count": c, "total_ms": round(t * 1e3, 3), "max_us": round(mx * 1e6, 1),
-                      "dist": distribution((round(x * 1e6, 3) for x in self.irq_times[n]), "us")}
+                      "dist": self._us(self.irq_times[n])}
                      for n, (c, t, mx) in sorted(self.irqs.items(), key=lambda kv: -kv[1][1])[:top]],
         }
+
+    @staticmethod
+    def _us(pts: list[tuple[float, float]]) -> dict | None:
+        """Distribution in us of [(time, seconds)], with the samples. To the ns: the differences of board times
+        (~1e6 s) carry float noise of ~0.2 ns."""
+        us = [(t, round(x * 1e6, 3)) for t, x in pts]
+        return keep(distribution((x for _, x in us), "us"), us, "ftrace")
 
 
 ENTRIES_RE = re.compile(r"^# entries-in-buffer/entries-written: (\d+)/(\d+)\s+#P:(\d+)")
@@ -1518,12 +1639,13 @@ def rates_summary(log: Path, skip: int = 3) -> dict:
         med = statistics.median(v)
         out[topic] = {"reports": len(reps), "median_hz": round(med, 2),
                       "mean_hz": round(statistics.fmean(v), 2), "p10_hz": _pct(v, 0.1), "p90_hz": _pct(v, 0.9),
-                      "min_hz": v[0], "max_hz": v[-1], "dist": distribution(v, "Hz")}
+                      "min_hz": v[0], "max_hz": v[-1],
+                      "dist": keep(distribution(v, "Hz"), [(r["t"], r["hz"]) for r in kept], "board")}
         if med > 0:   # drops: seconds below 90 % of the median rate (F93)
             out[topic]["dist"]["tail"] = tail_summary([(r["t"], r["hz"]) for r in kept], below=0.9 * med)
-        gaps = [us / 1e3 for r in kept for us in r.get("dt_us", [])]
-        if gaps:   # message intervals as the probe received them
-            out[topic]["jitter"] = jitter_summary(gaps)
+        gaps = [(r["t"], us / 1e3) for r in kept for us in r.get("dt_us", [])]
+        if gaps:   # message intervals as the probe received them (their times: the report's second)
+            out[topic]["jitter"] = jitter_summary([g for _, g in gaps], times=[t for t, _ in gaps], clock="board")
     return out
 
 
@@ -1571,7 +1693,7 @@ def bag_summary(meta: Path) -> dict:
             rows = list(csv.DictReader(fh))
         for col in ("value", "latency_ms"):
             pts = [(int(r["t_ns"]) / 1e9, float(r[col])) for r in rows if r.get(col) not in (None, "", "None")]
-            d = distribution((v for _, v in pts), "ms" if col == "latency_ms" else None)
+            d = keep(distribution((v for _, v in pts), "ms" if col == "latency_ms" else None), pts, "board")
             if d:
                 d["tail"] = tail_summary([(t, v) for t, v in pts if math.isfinite(v)])
                 series[f"/{f.stem.replace('__', '/')}:{col}"] = d
@@ -1723,7 +1845,7 @@ def ros_summary(path: Path, top: int = 25) -> dict:
     rows = []
     for cb, runs in sorted(by_cb.items(), key=lambda kv: -sum(d for _, d in kv[1]))[:top]:
         ds = sorted(d for _, d in runs)
-        dist = distribution((x * 1e3 for x in ds), "ms")
+        dist = keep(distribution((x * 1e3 for x in ds), "ms"), [(t, d * 1e3) for t, d in runs], "board")
         dist["tail"] = tail_summary([(t, d * 1e3) for t, d in runs])
         rows.append({"callback": str(cb), "what": rt.label(cb), "node": rt.node(cb), "process": procs.get(cb),
                      "symbol": rt.symbols.get(cb), "n": len(ds), "mean_ms": round(statistics.fmean(ds) * 1e3, 3),
@@ -1734,19 +1856,21 @@ def ros_summary(path: Path, top: int = 25) -> dict:
     for topic in sorted(set(rt.publishes) | set(rt.latency)):
         pts = rt.latency.get(topic, [])
         lat = sorted(x for _, x in pts)
-        dist = distribution((x * 1e3 for x in lat), "ms")
+        dist = keep(distribution((x * 1e3 for x in lat), "ms"), [(t, x * 1e3) for t, x in pts], "board")
         if dist:
             dist["tail"] = tail_summary([(t, x * 1e3) for t, x in pts])
         topics.append({"topic": topic, "publish_hz": round(rt.publishes.get(topic, 0) / span, 2) if span else None,
                        "takes": len(lat), "latency_p50_ms": round(_pct(lat, 0.5) * 1e3, 3) if lat else None,
                        "latency_p99_ms": round(_pct(lat, 0.99) * 1e3, 3) if lat else None, "latency": dist})
     # jitter: a timer's runs start one period apart (rclcpp skips the periods it missed); a publisher's publishes
+    def jitter(times: list[float], period_ms: float | None = None) -> dict:
+        times = sorted(times)
+        return jitter_summary(gaps_ms(times), period_ms, times[1:], "board") or {}
     timers = [{"callback": str(cb), "node": rt.node(cb), "what": rt.label(cb), "runs": len(by_cb[cb]),
-               **(jitter_summary(gaps_ms([t for t, _ in by_cb[cb]]), period / 1e6) or {})}
+               **jitter([t for t, _ in by_cb[cb]], period / 1e6)}
               for cb, period in rt.timer_period.items() if len(by_cb.get(cb, [])) >= 3]
     publishers = [{"topic": rt.topics_pub.get(h, "?"), "node": rt.nodes.get(rt.pub_node.get(h)),
-                   "publishes": len(ts), "hz": round(len(ts) / span, 2) if span else None,
-                   **(jitter_summary(gaps_ms(ts)) or {})}
+                   "publishes": len(ts), "hz": round(len(ts) / span, 2) if span else None, **jitter(ts)}
                   for h, ts in rt.pub_times.items() if len(ts) >= 3]
     log = path.with_name("ros2.log")
     discarded = sum(int(n) for n in re.findall(r"discarded (\d+) events", log.read_text(errors="replace"))) \
@@ -1995,8 +2119,30 @@ def analyze(d: Path) -> dict:
     helpers = sorted(d.glob("with*.log"))
     if helpers:
         s["helpers"] = {h.stem: _ANSI.sub("", h.read_text(errors="replace")).splitlines()[-3:] for h in helpers}
+    save_samples(d, {name: x.pop("_samples") for name, x in distributions(s).items() if "_samples" in x})
+    s = public(s)
     (d / "summary.json").write_text(to_json(s) + "\n")
     return s
+
+
+def save_samples(d: Path, series: dict[str, dict]) -> None:
+    """DIR/samples.json.gz: the raw values of every distribution of summary.json, by the names of distributions()
+    ({"version": 1, "series": {NAME: {"clock", "t", "v"}}}, keep()), for the analysis image."""
+    path = d / "samples.json.gz"
+    if series:
+        with gzip.open(path, "wt", compresslevel=6) as f:
+            json.dump({"version": 1, "series": series}, f, separators=(",", ":"))
+    elif path.exists():
+        path.unlink()
+
+
+def load_samples(d: Path) -> dict[str, dict]:
+    """The raw values save_samples() wrote, by distribution name; {} for a recording analyzed before they existed."""
+    path = d / "samples.json.gz"
+    if not path.exists():
+        return {}
+    with gzip.open(path, "rt") as f:
+        return json.load(f).get("series", {})
 
 
 def _table(rows: list[dict], cols: list[tuple[str, str, str]], limit: int = 10) -> list[str]:
@@ -2224,7 +2370,7 @@ def cmd_compare(p, a) -> None:
     """Several recordings side by side (e.g. native vs container, ONNX Runtime vs TensorRT): traces/compare/<name>/."""
     dirs = [_resolve(t) for t in a.targets]
     sums = [analyze(d) for d in dirs]
-    print("\n".join(format_compare(sums, recording_labels(sums), a.hist)))
+    print("\n".join(format_compare(sums, recording_labels(sums), a.hist, [load_samples(d) for d in dirs])))
     out = J.REPO / "traces" / "compare" / (a.name or dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
     rc = J.in_container(p, shlex.join(["python3", "/opt/jxb/toolchain/jxb_plot.py", "--compare", str(out),
                                        *(["--hist", *a.hist] if a.hist is not None else []), "--",

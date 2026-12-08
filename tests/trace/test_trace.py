@@ -650,6 +650,21 @@ class BagTest(unittest.TestCase):
         self.assertEqual((cam["n"], cam["unit"], cam["min"], cam["max"]), (1200, "ms", 1.0, 1.9))
         self.assertEqual(cam["hist"]["scale"], "linear")
         self.assertNotIn("/camera/color/camera_info:value", b["series"])
+        self.assertEqual(inf["_samples"]["t"][:2], [0.0, 0.2])               # the raw values, for samples.json.gz
+        self.assertEqual((inf["_samples"]["clock"], inf["_samples"]["v"][0]), ("board", INFERENCE_MS[0]))
+
+    def test_samples_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.bag(d)
+            s = jxb_trace.analyze(d)
+            series = jxb_trace.load_samples(d)
+            stored = json.loads((d / "summary.json").read_text())
+        name = "bag /object_detection/inference_time:value"
+        self.assertEqual(series[name]["v"], [jxb_trace._sig(v, 6) for v in INFERENCE_MS])   # 6 digits
+        self.assertEqual(len(series[name]["t"]), len(INFERENCE_MS))
+        self.assertNotIn("_samples", json.dumps(s) + json.dumps(stored))   # only in samples.json.gz
+        self.assertEqual(jxb_trace.load_samples(Path("/nonexistent")), {})
 
     def test_report(self):
         jxb_trace.UNICODE = True
@@ -714,6 +729,18 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(jxb_trace.compare_selection(idx, [])[1:], (0, 1))        # --hist alone: all
         self.assertEqual(jxb_trace.compare_selection(idx, ["timer 7"])[0], ["ros callback /n timer 7 ms"])
 
+    def test_significance_lines(self):
+        sums = self.summaries()
+        name = "bag /object_detection/inference_time:value"
+        samples = [{name: {"clock": "board", "t": None, "v": [v * scale for v in INFERENCE_MS]}}
+                   for scale in (1.0, 0.45)]
+        lines = jxb_trace.format_compare(sums, ["cuda", "trt"], ["inference"], samples)
+        sig = next(line for line in lines if line.startswith("  trt vs cuda: "))
+        # every value scaled by 0.45: both quantiles -55 %, p50's interval narrow, p99's of 202 values wide; trt's
+        # values smaller in almost every pair (its warm-up and late outliers exceed cuda's bulk)
+        self.assertRegex(sig, r"p50 -55 % \(-55\.\d to -54\.\d\), p99 -55 % \(.*Cliff's delta -0\.98, p < 0\.001")
+        self.assertFalse(any(" vs " in line for line in jxb_trace.format_compare(sums, ["cuda", "trt"])))
+
     def test_labels(self):
         sums = self.summaries()
         self.assertEqual(jxb_trace.recording_labels(sums), ["cuda", "trt"])
@@ -721,6 +748,47 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(jxb_trace.recording_labels(sums), [s["trace"] for s in sums])
         sums[1]["dir"] = "/x/samx/20261201-100500-launch-trt"
         self.assertEqual(jxb_trace.recording_labels(sums), ["nano/cuda", "samx/cuda"])
+
+
+class StatsTest(unittest.TestCase):
+    def test_mann_whitney(self):
+        p, delta = jxb_trace.mann_whitney([1, 2, 3, 4, 5], [6, 7, 8, 9, 10])
+        self.assertAlmostEqual(p, 0.01219, places=4)     # scipy.stats.mannwhitneyu, asymptotic, continuity
+        self.assertEqual(delta, 1.0)
+        # ties: b larger in 15 of 20 pairs (ties as halves); tie term (4^3 - 4) + (3^3 - 3) = 84, sd 3.837, z 1.173
+        p, delta = jxb_trace.mann_whitney([1, 2, 2, 3], [2, 2, 3, 3, 4])
+        self.assertAlmostEqual(p, 0.2409, places=4)
+        self.assertAlmostEqual(delta, 0.5)
+        self.assertEqual(jxb_trace.mann_whitney([1.0] * 5, [1.0] * 5), (1.0, 0.0))
+
+    def test_quantile_boot(self):
+        # the Beta shortcut has the distribution of a resample's quantile: compare with real resamples
+        import random
+        rng = random.Random(3)
+        v = sorted(rng.expovariate(1.0) for _ in range(300))
+        fast = jxb_trace.quantile_boot(v, 0.9, rng, 4000)
+        slow = [jxb_trace._pct(sorted(rng.choices(v, k=len(v))), 0.9) for _ in range(4000)]
+        for q in (0.05, 0.5, 0.95):
+            self.assertAlmostEqual(jxb_trace._pct(sorted(fast), q), jxb_trace._pct(sorted(slow), q), delta=0.06)
+
+    def test_significance(self):
+        import random
+        rng = random.Random(5)
+        a = [rng.gauss(10, 1) for _ in range(500)]
+        same = jxb_trace.significance(a, [rng.gauss(10, 1) for _ in range(500)])
+        self.assertLess(same["p50"]["lo"], 0)
+        self.assertGreater(same["p50"]["hi"], 0)              # no change: the interval holds 0
+        self.assertGreater(same["p"], 0.01)
+        slower = jxb_trace.significance(a, [x + 1 for x in a])
+        self.assertTrue(8 < slower["p50"]["lo"] < 10 < slower["p50"]["hi"] < 12)   # +10 %
+        self.assertLess(slower["p"], 1e-6)
+        few = jxb_trace.significance(a[:50], a[:50])
+        self.assertNotIn("p99", few)                         # p99 needs 100 values of each
+        self.assertIsNone(jxb_trace.significance(a[:9], a))
+        zero = jxb_trace.significance([0.0] * 300, [1.0] * 300)
+        self.assertEqual((zero["p50"]["relative"], zero["p50"]["change"]), (False, 1.0))   # in the unit
+        line = jxb_trace.format_significance(zero, "b", "a", "ms")
+        self.assertIn("p50 +1 ms (+1 to +1)", line)
 
 
 # a 100 ms timer of /object_detection that runs late once and skips a period, and a publisher on /detections

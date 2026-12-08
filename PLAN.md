@@ -302,8 +302,14 @@ Like the Renesas RDK's VS Code tasks/launch configs, but as `jxb` commands first
       rate drops); jitter of timers and publishers from `--ros-trace`, and of messages at the rate probe (`dt_us`)
       (F94) (2026-12-08)
 - [ ] Check the rate probe's message intervals on a board (one short `jxb launch --rates` run)
-- [ ] Analysis suite, next: significance of differences between recordings (bootstrap intervals of p50/p99), CSV
-      export of the distributions, per-iteration latencies in `jxb trace bench`
+- [x] Analysis suite, step 3: raw values of every distribution in `samples.json.gz`; `jxb trace compare` gives
+      each recording's change of p50/p99 against the first with 95 % bootstrap intervals, Cliff's delta and a
+      Mann-Whitney p (2026-12-08)
+- [ ] Analysis suite, next: CSV export of the distributions, per-iteration latencies in `jxb trace bench`
+- [ ] Analysis image (one x86_64 image for all profiles: pandas, SciPy, scikit-learn, networkx, ruptures, Perfetto's
+      trace processor, the boards' nsys 2025.6.3; a first version built on 2026-12-08 and dropped as too large a
+      step for now): change points (throttling, memory growth), extreme-value tail fits, ML detectors of bad runs
+      and bad seconds, the deployment's shared-library network, CARET-style path latency, `nsys recipe`
 - [x] SAM's dev container as a deployment: profiles `samk`/`samc` (+`-gpu`) run board commands in SAM's image with
       its devcontainer flags, build on the board inside it; `jxb image fetch/export` with images pinned by their
       layers (2026-12-01)

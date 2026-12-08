@@ -380,7 +380,9 @@ def compare(out: Path, dirs: list[Path], patterns: list[str] | None = None) -> P
     shown = jxb_trace.compare_selection([jxb_trace.distributions(s) for s in sums], patterns)[0]
     if shown:
         plot = plot_distributions(out, sums, labels, shown)
-        md += ["", "## Distributions", "", "```text", *jxb_trace.format_compare(sums, labels, patterns), "```"]
+        samples = [jxb_trace.load_samples(Path(d)) for d in dirs]
+        md += ["", "## Distributions", "", "```text", *jxb_trace.format_compare(sums, labels, patterns, samples),
+               "```"]
         if plot:
             md += ["", f"![distributions]({plot.name})"]
     (out / "compare.md").write_text("\n".join(md) + "\n")
