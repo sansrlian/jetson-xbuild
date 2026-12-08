@@ -83,6 +83,8 @@ class KernelTest(unittest.TestCase):
         self.assertEqual(tasks["detector"]["switches"], 2)
         self.assertEqual(tasks["detector"]["preempted"], 1)
         self.assertAlmostEqual(tasks["detector"]["wakeup_us"]["max"], 50.0, places=1)
+        self.assertEqual((tasks["detector"]["wakeup_us"]["unit"], tasks["detector"]["wakeup_us"]["n"]), ("us", 1))
+        self.assertEqual(k["wakeup_us"]["n"], 1)                     # all tasks: one wakeup in the fixture
         self.assertAlmostEqual(tasks["ros2 run"]["cpu_ms"], 0.95, places=3)   # comm with a space
         self.assertEqual(tasks["detector"]["tgid"], 2000)
 
@@ -93,6 +95,10 @@ class KernelTest(unittest.TestCase):
         irqs = {i["name"]: i for i in k["irqs"]}
         self.assertAlmostEqual(irqs["irq24 eth0"]["max_us"], 10.0, places=1)
         self.assertAlmostEqual(irqs["softirq NET_RX"]["max_us"], 30.0, places=1)
+        self.assertEqual(irqs["irq24 eth0"]["dist"]["p50"], 10.0)      # rounded to the ns: no float noise
+        text = jxb_trace.format_kernel(k)
+        self.assertIn("(all tasks)", text)
+        self.assertIn("IRQ and softirq handlers", text)
         proc = k["top_processes"][0]
         self.assertEqual((proc["tgid"], proc["comm"]), (2000, "detector"))
         self.assertAlmostEqual(proc["cpu_ms"], 8.95, places=3)
@@ -157,8 +163,17 @@ class NsysTest(unittest.TestCase):
             self.assertEqual(n["cuda_api"][0]["count"], 2)
             self.assertEqual([r["name"] for r in n["nvtx"]], ["infer"])
             self.assertEqual(n["os_runtime"][0]["name"], "pthread_cond_wait")
+            conv = n["gpu"]["top_kernels"][0]["dist"]            # durations in us
+            self.assertEqual((conv["unit"], conv["n"], conv["min"], conv["max"]), ("us", 2, 1000.0, 1000.0))
+            api = n["cuda_api"][0]["dist"]
+            self.assertEqual((api["n"], api["min"], api["max"]), (2, 10.0, 20.0))
+            self.assertEqual((n["nvtx"][0]["dist"]["n"], n["nvtx"][0]["dist"]["p50"]), (1, 2000.0))
+            self.assertEqual(n["os_runtime"][0]["dist"]["max"], 10000.0)
             self.assertNotIn("errors", n)
             json.dumps(n)
+            text = jxb_trace.format_summary({"trace": "t", "nsys": n})
+            self.assertIn("kernels by GPU time; durations in", text)
+            self.assertIn("NVTX ranges, durations in", text)
 
     def test_union(self):
         self.assertEqual(jxb_trace._union_ns([(0, 10), (5, 20), (30, 40)]), 30)
@@ -169,12 +184,34 @@ class RatesTest(unittest.TestCase):
     def test_rates(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "rates.log"
-            rows = [{"probe": "/img", "t": i, "hz": hz, "n": int(hz)} for i, hz in enumerate([3, 10, 20, 24, 23, 25, 22])]
+            # the last report: the second in which the stack stopped
+            rows = [{"probe": "/img", "t": i, "hz": hz, "n": int(hz)}
+                    for i, hz in enumerate([3, 10, 20, 24, 23, 25, 22, 9])]
             log.write_text("starting\n" + "\n".join(json.dumps(r) for r in rows) + "\n")
             r = jxb_trace.rates_summary(log)["/img"]
-            self.assertEqual(r["reports"], 7)
-            self.assertEqual(r["median_hz"], 23.5)       # first three reports skipped
+            self.assertEqual(r["reports"], 8)
+            self.assertEqual(r["median_hz"], 23.5)       # first three reports and the last one skipped
             self.assertEqual((r["min_hz"], r["max_hz"]), (22, 25))
+            self.assertEqual((r["dist"]["n"], r["dist"]["unit"], sum(r["dist"]["hist"]["counts"])), (4, "Hz", 4))
+            self.assertNotIn("jitter", r)                                 # probes before 2026-12: no intervals
+
+    def test_intervals_and_drops(self):
+        # jxb_rate_probe.py since 2026-12: the intervals of each second's messages (us); a 30 Hz topic that stalls
+        hz = [10, 30, 30] + [30] * 12 + [20, 0, 30] + [30] * 2 + [12]
+        dt = {15: [33333] * 19 + [66667], 16: [], 17: [100000] + [33333] * 29}   # a gap, a second without any
+        rows = [{"probe": "/cam", "t": 100.0 + i, "hz": h, "n": h, "dt_us": dt.get(i, [33333] * h)}
+                for i, h in enumerate(hz)]
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "rates.log"
+            log.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+            r = jxb_trace.rates_summary(log)["/cam"]
+        tail = r["dist"]["tail"]                                        # seconds below 90 % of 30 Hz
+        self.assertEqual((tail["below"], tail["outliers"], tail["longest_run"], tail["warmup"]), (27.0, 2, 2, 0))
+        self.assertEqual(tail["worst"][0], [13.0, 0.0])                 # 0 Hz, 13 s after the first kept report
+        j = r["jitter"]
+        self.assertEqual((j["period_ms"], j["nominal"], j["late"]), (33.333, False, 2))   # 66.7 and 100 ms
+        self.assertIsNone(j["missed"])                                  # no nominal period: drops show in the rate
+        self.assertEqual(j["interval"]["unit"], "ms")
 
 
 # BOARD_STATE on nano-lab (25 W), shortened to two CPUs' idle states and three devfreq devices
@@ -426,6 +463,13 @@ class RosTraceTest(unittest.TestCase):
         self.assertEqual((cbs["timer 100 ms"]["node"], cbs["timer 100 ms"]["mean_ms"]), ("/object_detection", 0.5))
         topics = {t["topic"]: t for t in r["topics"]}
         self.assertEqual(topics["/camera/image"]["latency_p50_ms"], 50.0)    # take 1000.1 s, source 1000.05 s
+        self.assertEqual((topics["/camera/image"]["latency"]["unit"], topics["/camera/image"]["latency"]["max"]),
+                         ("ms", 50.0))
+        self.assertIsNone(topics["/detections"]["latency"])                 # published, never taken
+        self.assertEqual(cbs["sub /camera/image"]["dist"]["p99"], 22.0)
+        names = jxb_trace.distributions({"ros": r})
+        self.assertIn("ros callback /object_detection sub /camera/image", names)
+        self.assertIn("ros latency /camera/image", names)
         self.assertAlmostEqual(topics["/detections"]["publish_hz"], 1 / 0.2004, places=2)
         self.assertEqual(r["discarded_events"], 7)
         self.assertIn("LTTng discarded 7 events", "\n".join(jxb_trace.format_ros(r)))
@@ -443,6 +487,268 @@ class RosTraceTest(unittest.TestCase):
         self.assertAlmostEqual(cb["ts"], 100010.0, places=1)    # 0.10001 s after the recording's start, in us
         self.assertAlmostEqual(cb["dur"], 22000.0, places=1)
         self.assertIn("detector 10", [e["args"]["name"] for e in ev["traceEvents"] if e.get("name") == "thread_name"])
+
+
+# Inference times as /object_detection/inference_time records them (ms): a slow first inference (warm-up), the bulk
+# at 23-26 ms, one late outlier
+INFERENCE_MS = [87.5] + [23.1 + 0.03 * (i % 97) for i in range(200)] + [106.3]
+
+
+class HistogramTest(unittest.TestCase):
+    def setUp(self):
+        self.unicode = jxb_trace.UNICODE
+        jxb_trace.UNICODE = True
+
+    def tearDown(self):
+        jxb_trace.UNICODE = self.unicode
+
+    def test_distribution(self):
+        d = jxb_trace.distribution(INFERENCE_MS, "ms")
+        self.assertEqual((d["n"], d["unit"], d["min"], d["max"]), (202, "ms", 23.1, 106.3))
+        self.assertEqual(d["p50"], sorted(INFERENCE_MS)[101])         # nearest rank, like _pct
+        self.assertEqual(sum(d["hist"]["counts"]), 202)
+        self.assertEqual(len(d["hist"]["counts"]), jxb_trace.HIST_BINS)
+        self.assertEqual(d["hist"]["scale"], "log")                    # positive, max > 3 x min
+        self.assertEqual(d["hist"]["counts"][-1], 1)                   # 106.3 in the last bin
+        self.assertEqual(jxb_trace.distribution([-1.0, 0.0, 2.0])["hist"]["scale"], "linear")
+        one = jxb_trace.distribution([5.0, 5.0])
+        self.assertEqual((one["hist"]["counts"], one["stdev"]), ([2], 0.0))
+        self.assertIsNone(jxb_trace.distribution([]))
+        nan = jxb_trace.distribution([1.0, float("nan"), 2.0, float("inf")])   # a node that published NaN
+        self.assertEqual((nan["n"], nan["max"], nan["nonfinite"]), (2, 2.0, 2))
+        self.assertNotIn("nonfinite", jxb_trace.distribution([1.0]))
+        self.assertIn("2 NaN/inf left out", jxb_trace.format_hist("bag x", nan)[0])
+
+    def test_zero_durations(self):
+        # ftrace counts in us: a 0 us handler stays on a log axis, in its first bin
+        d = jxb_trace.distribution([0.0, 0.0, 1.0, 2.0, 50.0], "us")
+        self.assertEqual((d["min"], d["hist"]["scale"], d["hist"]["lo"], d["hist"]["counts"][0]), (0.0, "log", 1.0, 3))
+        self.assertEqual(jxb_trace.distribution([0.0, 1.0, 50.0])["hist"]["scale"], "linear")   # no unit: no
+        short = jxb_trace.distribution([0.0, 1.0, 2.0], "us")         # linear from 0: the table's axis stays log
+        self.assertEqual(jxb_trace.hist_axis([d, short]), ("log", 1.0, 50.0))
+
+    def test_rebin_keeps_counts(self):
+        d = jxb_trace.distribution(INFERENCE_MS, "ms")
+        for axis in (("log", 10.0, 200.0), ("linear", 0.0, 120.0), ("log", 23.1, 106.3), ("linear", 30.0, 50.0)):
+            cells = jxb_trace.rebin(d, axis, 24)
+            self.assertAlmostEqual(sum(cells), 202, places=6)            # outside the axis: the edge cells
+        cells = jxb_trace.rebin(d, ("linear", 0.0, 120.0), 24)          # 5 ms per cell
+        self.assertAlmostEqual(cells[4] + cells[5], 200, places=6)      # the bulk, 20-30 ms
+        point = jxb_trace.distribution([7.0])
+        self.assertEqual(jxb_trace.rebin(point, ("linear", 0.0, 10.0), 10)[7], 1)
+
+    def test_axis_and_ruler(self):
+        d = jxb_trace.distribution(INFERENCE_MS, "ms")
+        self.assertEqual(jxb_trace.hist_axis([d]), ("log", 20.0, 200.0))             # 1-2-5 bounds
+        self.assertEqual(jxb_trace.hist_axis([d], zero=True)[:2], ("linear", 0.0))
+        self.assertEqual(jxb_trace.hist_axis([d], snap=False), ("log", 23.1, 106.3))
+        # labels start at their value; decades first, the set with a unit's 1
+        self.assertEqual(jxb_trace.ruler(("log", 0.01, 1000.0), 24, "ms"), "10µs      1ms      100ms")
+        self.assertEqual(jxb_trace.ruler(("log", 10.0, 200.0), 24, "ms"), "10ms  20ms   50ms 100ms ")
+        self.assertEqual(jxb_trace.ruler(("linear", -0.5, 2.0), 24), "     0        1        2")
+        self.assertEqual(jxb_trace.ruler(("log", 1.0, 1e5), 24, "us").split(), ["1µs", "100µs", "10ms"])
+
+    def test_sparkline_and_ascii(self):
+        self.assertEqual(jxb_trace.sparkline([0, 1, 4, 8, 0]), " ▁▄█ ")
+        self.assertEqual(jxb_trace.sparkline([0.001, 100]), "▁█")        # any value at all shows
+        jxb_trace.UNICODE = False
+        self.assertEqual(jxb_trace.sparkline([0, 1, 4, 8, 0]), " .=@ ")
+        text = "\n".join(jxb_trace.format_hist("bag x", jxb_trace.distribution(INFERENCE_MS, "us")))
+        self.assertTrue(text.isascii())
+        self.assertIn("bag x (us): n 202", text)                    # the unit in ASCII
+
+    def test_detail(self):
+        lines = jxb_trace.format_hist("bag /object_detection/inference_time:value",
+                                      jxb_trace.distribution(INFERENCE_MS))
+        self.assertIn("n 202, mean", lines[0])
+        marks = {m: line for line in lines[1:] for m in line.split()[-2:] if m in ("p50", "p95", "p99", "max")}
+        self.assertEqual(set(marks), {"p50", "p95", "p99", "max"})
+        self.assertTrue(marks["max"].lstrip().startswith("["))
+        self.assertIn("106.3]", marks["max"])                          # the last bin, closed
+        self.assertTrue(any(line.strip() == "⋮" for line in lines))    # empty bins between bulk and outliers
+        self.assertLessEqual(len(lines), 1 + 16)
+        d = jxb_trace.distribution(INFERENCE_MS)
+        for key in ("p50", "p95", "p99"):                              # each mark on the bin that holds it
+            lo, hi = map(float, marks[key].split(")")[0].strip(" [").split(", "))
+            self.assertTrue(lo <= d[key] < hi, (key, d[key], lo, hi))
+
+    def test_tails(self):
+        series = [(i * 0.2, v) for i, v in enumerate(INFERENCE_MS)]
+        t = jxb_trace.tail_summary(series)
+        self.assertEqual((t["n"], t["outliers"], t["warmup"], t["warmup_worst"]), (202, 2, 1, 87.5))
+        self.assertEqual(t["worst"], [[40.2, 106.3], [0.0, 87.5]])      # largest first, s after the first value
+        self.assertEqual((t["steady"]["n"], t["steady"]["max"]), (201, 106.3))
+        self.assertLess(t["above"], 87.5)
+        steady = jxb_trace.tail_summary([(i, 30.0) for i in range(20)])    # constant: no outlier at all
+        self.assertEqual((steady["outliers"], steady["warmup"], steady["worst"]), (0, 0, []))
+        self.assertIsNone(jxb_trace.tail_summary([(0, 1.0)] * 9))
+        text = jxb_trace._tail_text(t, "ms")
+        self.assertIn("2 of 202 (0.99 %) above", text)
+        self.assertIn("warm-up: the first 1 (87.5 ms)", text)
+
+    def test_jitter(self):
+        j = jxb_trace.jitter_summary(jxb_trace.gaps_ms([0.0, 0.1, 0.2, 0.4, 0.5, 0.8]), 100.0)   # a 100 ms timer
+        # 9 periods from 0 to 0.8 s, 6 runs: 3 without a run
+        self.assertEqual((j["period_ms"], j["nominal"], j["late"], j["missed"]), (100.0, True, 2, 3))
+        # late, then on schedule again (rclcpp keeps a timer's schedule): late but nothing missed
+        late = jxb_trace.jitter_summary([100.0, 190.0, 10.0, 100.0], 100.0)
+        self.assertEqual((late["late"], late["missed"]), (1, 0))
+        self.assertEqual((j["interval"]["n"], j["interval"]["max"], j["spread_ms"]), (5, 300.0, 200.0))
+        self.assertIsNone(jxb_trace.jitter_summary([5.0]))
+
+    def test_numbers(self):
+        self.assertEqual([jxb_trace._num(v) for v in (9999.6, 12345.6, 0.0401, 153.265, 0.0, 7)],
+                         ["10000", "12346", "0.0401", "153.3", "0", "7"])
+
+    def test_json_lists_on_one_line(self):
+        obj = {"hist": {"counts": [1, 0, 2]}, "text": "a [\n 1,\n 2\n] b", "series": [[0.5, -1.0, 2e-05]], "e": []}
+        text = jxb_trace.to_json(obj)
+        self.assertIn('"counts": [1, 0, 2]', text)
+        self.assertIn("[0.5, -1.0, 2e-05]", text)
+        self.assertEqual(json.loads(text), obj)
+
+
+# rosbag2 metadata.yaml (shortened) and the CSVs jxb_bag_csv.py writes
+BAG_METADATA = """rosbag2_bagfile_information:
+  version: 9
+  storage_identifier: mcap
+  duration:
+    nanoseconds: 40000000000
+  message_count: 1402
+  topics_with_message_count:
+    - topic_metadata:
+        name: /object_detection/inference_time
+        type: std_msgs/msg/Float32
+        serialization_format: cdr
+      message_count: 202
+    - topic_metadata:
+        name: /camera/color/camera_info
+        type: sensor_msgs/msg/CameraInfo
+        serialization_format: cdr
+      message_count: 1200
+"""
+
+
+class BagTest(unittest.TestCase):
+    def bag(self, d: Path) -> Path:
+        (d / "bag/csv").mkdir(parents=True)
+        (d / "bag/metadata.yaml").write_text(BAG_METADATA)
+        (d / "bag/csv/object_detection__inference_time.csv").write_text(
+            "t_ns,value,latency_ms\n" + "".join(f"{i * 200000000},{v},\n" for i, v in enumerate(INFERENCE_MS)))
+        (d / "bag/csv/camera__color__camera_info.csv").write_text(
+            "t_ns,value,latency_ms\n" + "".join(f"{i},,{1.0 + (i % 10) / 10}\n" for i in range(1200)))
+        return d / "bag/metadata.yaml"
+
+    def test_series(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = jxb_trace.bag_summary(self.bag(Path(d)))
+        inf = b["series"]["/object_detection/inference_time:value"]
+        self.assertEqual((inf["n"], inf["unit"], inf["max"], inf["hist"]["scale"]), (202, None, 106.3, "log"))
+        self.assertEqual((inf["tail"]["outliers"], inf["tail"]["warmup"]), (2, 1))   # warm-up 87.5, late 106.3
+        self.assertEqual(inf["tail"]["worst"][0], [40.2, 106.3])            # 200 ms apart in the CSV
+        cam = b["series"]["/camera/color/camera_info:latency_ms"]
+        self.assertEqual((cam["n"], cam["unit"], cam["min"], cam["max"]), (1200, "ms", 1.0, 1.9))
+        self.assertEqual(cam["hist"]["scale"], "linear")
+        self.assertNotIn("/camera/color/camera_info:value", b["series"])
+
+    def test_report(self):
+        jxb_trace.UNICODE = True
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                s = {"trace": "t", "bag": jxb_trace.bag_summary(self.bag(Path(d)))}
+            text = jxb_trace.format_summary(s)
+            row = next(line for line in text.splitlines() if line.endswith("inference_time:value"))
+            self.assertIn("log", row.split())                         # its own axis, log from min to max
+            self.assertRegex(row, r"23\.1  [█▇▆▅▄▃▂▁ ]{24}  106\.3")   # min, histogram, max
+            full = jxb_trace.format_summary(s, hist=["inference"])
+            self.assertIn("histograms of 1 distribution:", full)
+            self.assertIn("bag /object_detection/inference_time:value: n 202", full)
+            self.assertIn("none matches nothing", jxb_trace.format_summary(s, hist=["nothing"]))
+            self.assertRegex(text, r"\n  bag /object_detection/inference_time:value: 2 of 202 \(0.99 %\) above")
+            self.assertIn("  outliers: 2 of 202", full)                    # in the detailed histogram too
+        finally:
+            jxb_trace.UNICODE = None
+
+
+class CompareTest(unittest.TestCase):
+    def summaries(self) -> list[dict]:
+        def rec(name: str, label: str, scale: float, extra: bool) -> dict:
+            s = {"trace": name, "dir": f"/x/nano/{name}", "meta": {"label": label},
+                 "bag": {"series": {"/object_detection/inference_time:value":
+                                    jxb_trace.distribution([v * scale for v in INFERENCE_MS])}},
+                 "rates": {"/img": {"dist": jxb_trace.distribution([30.0] * 50 + [21.0], "Hz")}}}
+            if extra:
+                s["rates"]["/only_here"] = {"dist": jxb_trace.distribution([1.0], "Hz")}
+            return s
+        return [rec("20261201-100000-launch-cuda", "cuda", 1.0, True),
+                rec("20261201-100500-launch-trt", "trt", 0.45, False)]
+
+    def test_side_by_side(self):
+        jxb_trace.UNICODE = True
+        try:
+            sums = self.summaries()
+            lines = jxb_trace.format_compare(sums, jxb_trace.recording_labels(sums))
+        finally:
+            jxb_trace.UNICODE = None
+        text = "\n".join(lines)
+        self.assertIn("bag /object_detection/inference_time:value\n  recording", text)
+        rows = [line for line in lines if line.startswith(("  cuda ", "  trt "))]
+        self.assertEqual(len(rows), 4)                                # two distributions x two recordings
+        cuda, trt = rows[0], rows[1]
+        # one axis: TensorRT's bulk lies left of CUDA's
+        self.assertLess(trt.index("█"), cuda.index("█"))
+        self.assertIn("rate /img (Hz)", text)
+        self.assertIn("1 distribution is in one recording only", text)
+        only = jxb_trace.format_compare(sums, ["a", "b"], ["inference"])
+        self.assertNotIn("rate /img (Hz)", "\n".join(only))
+
+    def test_selection(self):
+        d = jxb_trace.distribution([1.0, 2.0])
+        idx = [{**{f"rate /t{i}": d for i in range(8)}, **{f"ros callback /n timer {i} ms": d for i in range(8)}},
+               {**{f"rate /t{i}": d for i in range(8)}, **{f"ros callback /n timer {i} ms": d for i in range(8)},
+                "bag /only_here:value": d}]
+        chosen, rest, single = jxb_trace.compare_selection(idx)
+        self.assertEqual(sum(n.startswith("rate ") for n in chosen), 8)           # the user's topics: all
+        self.assertEqual(sum(n.startswith("ros callback ") for n in chosen), 6)   # automatic ones: six
+        self.assertEqual((rest, single), (2, 1))
+        self.assertEqual(jxb_trace.compare_selection(idx, [])[1:], (0, 1))        # --hist alone: all
+        self.assertEqual(jxb_trace.compare_selection(idx, ["timer 7"])[0], ["ros callback /n timer 7 ms"])
+
+    def test_labels(self):
+        sums = self.summaries()
+        self.assertEqual(jxb_trace.recording_labels(sums), ["cuda", "trt"])
+        sums[1]["meta"]["label"] = "cuda"                             # same label: board/label, else the names
+        self.assertEqual(jxb_trace.recording_labels(sums), [s["trace"] for s in sums])
+        sums[1]["dir"] = "/x/samx/20261201-100500-launch-trt"
+        self.assertEqual(jxb_trace.recording_labels(sums), ["nano/cuda", "samx/cuda"])
+
+
+# a 100 ms timer of /object_detection that runs late once and skips a period, and a publisher on /detections
+RUN = (("callback_start", "callback = 0xF2, is_intra_process = 0"),
+       ("rcl_publish", "publisher_handle = 0x91, message = 0x2"), ("callback_end", "callback = 0xF2"))
+ROS_JITTER = ROS_TRACE + "\n".join(f"[{1000.2 + t:.9f}] nano-001 ros2:{ev}: {CTX}, {{ {fields} }}"
+                                   for t in (0.1, 0.2, 0.45, 0.5, 0.6) for ev, fields in RUN) + "\n"
+
+
+class RosJitterTest(unittest.TestCase):
+    def test_timers_and_publishers(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "ros2.txt"
+            f.write_text(ROS_JITTER)
+            r = jxb_trace.ros_summary(f)
+        timer = r["timers"][0]
+        self.assertEqual((timer["node"], timer["what"], timer["runs"], timer["period_ms"]),
+                         ("/object_detection", "timer 100 ms", 6, 100.0))
+        self.assertEqual((timer["late"], timer["missed"]), (1, 1))      # 250 ms: 1.5 periods passed, one skipped
+        self.assertEqual(timer["interval"]["min"], 50.0)                # the run after the late one
+        pub = next(p for p in r["publishers"] if p["topic"] == "/detections")
+        self.assertEqual((pub["node"], pub["publishes"]), ("/object_detection", 6))   # 1000.12 s and the five above
+        names = jxb_trace.distributions({"ros": r})
+        self.assertIn("ros timer /object_detection timer 100 ms", names)
+        self.assertIn("ros publish /detections", names)
+        text = "\n".join(jxb_trace.format_ros(r))
+        self.assertIn("timers: intervals between runs", text)
+        self.assertIn("publishers by rate", text)
 
 
 class MeminfoTest(unittest.TestCase):

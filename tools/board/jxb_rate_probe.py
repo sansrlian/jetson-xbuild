@@ -6,9 +6,11 @@ at 30 Hz): for image streams, probe a small companion topic such as their camera
 
   python3 jxb_rate_probe.py TOPIC [TOPIC ...]
 
-Prints one JSON line per second and topic: {"probe": TOPIC, "t": unix time, "hz": rate, "n": messages}. Topics are
-subscribed once they appear, with the publishers' reliability (reliable, depth 10, if all of them are reliable; else best
-effort).
+Prints one JSON line per second and topic: {"probe": TOPIC, "t": unix time, "hz": rate, "n": messages, "dt_us": [...]},
+dt_us the intervals between the messages that arrived in that second and their predecessors, in microseconds (the
+jitter in `jxb trace report`). They are arrival times at this process, so they include its own scheduling: an upper
+bound of the publisher's jitter. Topics are subscribed once they appear, with the publishers' reliability (reliable,
+depth 10, if all of them are reliable; else best effort).
 """
 import json
 import sys
@@ -25,6 +27,8 @@ class RateProbe(Node):
         super().__init__("jxb_rate_probe")
         self.topics = topics
         self.counts = {t: 0 for t in topics}
+        self.arrived = {t: None for t in topics}   # monotonic ns of the last message
+        self.gaps = {t: [] for t in topics}        # intervals of this second, us
         self.subs = {}
         self.last = time.monotonic()
         self.create_timer(0.5, self.subscribe_new)
@@ -47,6 +51,10 @@ class RateProbe(Node):
         return qos_profile_sensor_data
 
     def count(self, topic: str) -> None:
+        now = time.monotonic_ns()
+        if self.arrived[topic] is not None:
+            self.gaps[topic].append((now - self.arrived[topic]) // 1000)
+        self.arrived[topic] = now
         self.counts[topic] += 1
 
     def report(self) -> None:
@@ -55,9 +63,10 @@ class RateProbe(Node):
         for topic in self.topics:
             if topic in self.subs:
                 n = self.counts[topic]
-                print(json.dumps({"probe": topic, "t": round(time.time(), 3), "hz": round(n / dt, 2), "n": n}),
-                      flush=True)
+                print(json.dumps({"probe": topic, "t": round(time.time(), 3), "hz": round(n / dt, 2), "n": n,
+                                  "dt_us": self.gaps[topic]}, separators=(",", ":")), flush=True)
             self.counts[topic] = 0
+            self.gaps[topic] = []
 
 
 def main() -> None:

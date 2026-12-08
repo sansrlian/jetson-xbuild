@@ -3,7 +3,9 @@
 `jxb trace compare`, after `jxb trace report` has written summary.json.
 
   jxb_plot.py DIR [DIR ...]            per recording: DIR/plots/*.png and DIR/report.md
-  jxb_plot.py --compare OUT DIR ...    several recordings side by side: OUT/compare.md and OUT/*.png
+  jxb_plot.py --compare OUT [--hist [PATTERN ...]] -- DIR ...
+                                       several recordings side by side: OUT/compare.md and OUT/*.png; --hist
+                                       selects the distributions to compare (as `jxb trace compare --hist`)
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jxb_trace  # noqa: E402
+
+jxb_trace.UNICODE = True   # the reports are UTF-8 files
 
 plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False,
                      "axes.spines.right": False, "font.size": 9})
@@ -304,7 +308,46 @@ def board_differences(sums: list[dict], names: list[str]) -> list[str]:
     return md
 
 
-def compare(out: Path, dirs: list[Path]) -> Path:
+def plot_distributions(out: Path, sums: list[dict], labels: list[str], names: list[str]) -> Path | None:
+    """The distributions that `jxb trace compare` lists, one panel each: the recordings' histograms on one axis (log
+    where the text comparison uses one), as shares of their samples, so recordings of different length compare."""
+    names = names[:12]
+    if not names:
+        return None
+    idx = [jxb_trace.distributions(s) for s in sums]
+    cols = 2 if len(names) > 1 else 1
+    rows = math.ceil(len(names) / cols)
+    fig, ax = plt.subplots(rows, cols, figsize=(11, 2.6 * rows + 0.4), squeeze=False)
+    palette = plt.get_cmap("tab10")
+    for a, name in zip(ax.flat, names):
+        ds = [i.get(name) for i in idx]
+        axis = jxb_trace.hist_axis(ds, zero=any(d and d.get("unit") == "Hz" for d in ds))
+        scale, lo, hi = axis
+        cells = 60
+        edges = ([lo * (hi / lo) ** (i / cells) for i in range(cells + 1)] if scale == "log"
+                 else [lo + (hi - lo) * i / cells for i in range(cells + 1)])
+        for k, (d, label) in enumerate(zip(ds, labels)):
+            if d:
+                counts = jxb_trace.rebin(d, axis, cells)
+                a.stairs([c / d["n"] for c in counts], edges, color=palette(k % 10),
+                         label=f"{label}: p50 {jxb_trace._num(d['p50'])}, p99 {jxb_trace._num(d['p99'])}")
+                a.axvline(d["p50"], color=palette(k % 10), lw=0.8, ls="--")
+        if scale == "log":
+            a.set_xscale("log")
+        unit = next((d.get("unit") for d in ds if d and d.get("unit")), None)
+        a.set_title(name[:90] + (f" [{unit}]" if unit else ""), fontsize=8)
+        a.set_ylabel("share of samples")
+        a.legend(fontsize=6)
+    for a in list(ax.flat)[len(names):]:
+        a.set_visible(False)
+    fig.tight_layout()
+    p = out / "distributions.png"
+    fig.savefig(p)
+    plt.close(fig)
+    return p
+
+
+def compare(out: Path, dirs: list[Path], patterns: list[str] | None = None) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     sums = [json.loads((d / "summary.json").read_text()) for d in dirs]
     rows = [_metrics(s) for s in sums]
@@ -333,6 +376,13 @@ def compare(out: Path, dirs: list[Path]) -> Path:
         plt.close(fig)
         md += ["", "![comparison](compare.png)"]
     md += board_differences(sums, names)
+    labels = jxb_trace.recording_labels(sums)
+    shown = jxb_trace.compare_selection([jxb_trace.distributions(s) for s in sums], patterns)[0]
+    if shown:
+        plot = plot_distributions(out, sums, labels, shown)
+        md += ["", "## Distributions", "", "```text", *jxb_trace.format_compare(sums, labels, patterns), "```"]
+        if plot:
+            md += ["", f"![distributions]({plot.name})"]
     (out / "compare.md").write_text("\n".join(md) + "\n")
     (out / "compare.json").write_text(json.dumps(rows, indent=2) + "\n")
     print(f"{out}/compare.md")
@@ -343,9 +393,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dirs", nargs="+", type=Path)
     ap.add_argument("--compare", type=Path, metavar="OUT")
+    ap.add_argument("--hist", nargs="*", metavar="PATTERN", help="distributions to compare (all without)")
     a = ap.parse_args()
     if a.compare:
-        compare(a.compare, a.dirs)
+        compare(a.compare, a.dirs, a.hist)
     else:
         for d in a.dirs:
             report(d)

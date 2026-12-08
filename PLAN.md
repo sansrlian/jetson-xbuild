@@ -293,6 +293,17 @@ Like the Renesas RDK's VS Code tasks/launch configs, but as `jxb` commands first
       libraries link liblttng-ust); callback durations per node and topic/timer, publish rates, take latency,
       callbacks in the timelines. Found the detector working on 0.32 s old frames (F83) (2026-11-10)
 - [ ] ROS 2 tracing in container mode (the runtime container needs the user's LTTng socket directory)
+- [x] Distributions and histograms: every rate, bag value, callback duration, transport latency, wakeup latency and
+      handler or nsys duration is a distribution in summary.json (64-bin histogram, exact percentiles) and a small
+      histogram in the report's tables; `--hist PATTERN` in detail; `jxb trace compare` puts recordings on one
+      axis per distribution. Found warm-up outliers, two-mode callbacks and the rate probe's partial last report
+      (F93) (2026-12-08)
+- [x] Analysis suite, step 2: outliers and warm-up of every time-ordered series (bag, callbacks, take latencies,
+      rate drops); jitter of timers and publishers from `--ros-trace`, and of messages at the rate probe (`dt_us`)
+      (F94) (2026-12-08)
+- [ ] Check the rate probe's message intervals on a board (one short `jxb launch --rates` run)
+- [ ] Analysis suite, next: significance of differences between recordings (bootstrap intervals of p50/p99), CSV
+      export of the distributions, per-iteration latencies in `jxb trace bench`
 - [x] SAM's dev container as a deployment: profiles `samk`/`samc` (+`-gpu`) run board commands in SAM's image with
       its devcontainer flags, build on the board inside it; `jxb image fetch/export` with images pinned by their
       layers (2026-12-01)

@@ -47,6 +47,18 @@
 - `--dry-run` no longer hangs when a command would build the runtime image (`tar` of the sysroot ran for real).
 - `jxb board check` asks flock whether the measurement lock is held: the holder's note outlives a recording whose
   SSH session was cut, and the lock showed as held when it was free.
+- **Histograms and distributions:** every rate, bag value, callback duration, transport latency, wakeup latency and
+  IRQ or nsys duration is a distribution in `summary.json` (exact p50/p90/p95/p99/p99.9, 64-bin histogram), and the
+  report's tables show it as a small histogram next to the numbers (ASCII when the terminal isn't UTF-8,
+  `JXB_ASCII=1`). `jxb trace report --hist [PATTERN]` and `jxb launch --hist` add detailed histograms with p50, p95,
+  p99 and max marked; `jxb trace compare` prints the recordings' distributions on one axis each (`--hist PATTERN`
+  selects them) and adds `distributions.png`. Rate statistics now also leave out each topic's last report (the
+  partial second of the shutdown); NaN values are left out and counted (F93).
+- **Outliers and jitter:** the report lists the series with outliers (above Q3 + 3 IQR; rates: seconds below 90 % of
+  the median) with their warm-up, the p99 without it, the worst ones with their times and the longest run.
+  `--ros-trace` adds the jitter of every timer (intervals against its period: late runs, periods without a run)
+  and of every publisher; the rate probe now reports each message's interval (`dt_us`), and the report shows their
+  jitter and late intervals. `trace compare` shows each recording's share of outliers (F94).
 
 ## 1.1.1 (2026-11-12)
 
