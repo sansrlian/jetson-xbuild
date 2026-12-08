@@ -19,11 +19,9 @@ the end of --duration stops the launch with SIGINT, so the nodes shut down clean
               no deserialization, unlike `ros2 topic hz`)
   --ros-trace ROS 2 callbacks, publishes and takes with LTTng (no root, native mode): callback durations per node and
               topic/timer, publish rates, transport latency, and callback slices in `jxb trace perfetto`
-  --hist P    the report ends with the detailed histograms of the distributions whose name contains P (all of
-              them: --hist alone), e.g. --hist inference_time; its tables show a small histogram of each anyway
 
 The launch log, recordings and their analysis (`jxb trace report`, `jxb trace plot`) land in
-traces/<board>/<stamp>-launch-<label>/.
+traces/<board>/<stamp>-launch-<label>/, the histograms of every distribution in its histograms.html.
 """
 from __future__ import annotations
 
@@ -202,7 +200,4 @@ def register(sub, jxb) -> None:
     s.add_argument("--keep", action="store_true", help="keep the recording on the board")
     s.add_argument("--no-lock", action="store_true", help="--monitor without the board's measurement lock")
     s.add_argument("--json", action="store_true", help="print summary.json instead of the text report")
-    s.add_argument("--hist", nargs="*", metavar="PATTERN",
-                   help="report also the detailed histograms of the distributions whose name contains PATTERN "
-                   "(all without), e.g. --hist inference_time")
     s.set_defaults(fn=cmd_launch, cmd=[])

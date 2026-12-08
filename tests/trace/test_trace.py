@@ -1,5 +1,6 @@
 """Offline tests of jxb trace's parsers and analysis (no board needed): python3 -m unittest discover -s tests/trace"""
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -517,7 +518,7 @@ class HistogramTest(unittest.TestCase):
         nan = jxb_trace.distribution([1.0, float("nan"), 2.0, float("inf")])   # a node that published NaN
         self.assertEqual((nan["n"], nan["max"], nan["nonfinite"]), (2, 2.0, 2))
         self.assertNotIn("nonfinite", jxb_trace.distribution([1.0]))
-        self.assertIn("2 NaN/inf left out", jxb_trace.format_hist("bag x", nan)[0])
+        self.assertIn("2 NaN/inf left out", jxb_trace._hist_stats(nan))
 
     def test_zero_durations(self):
         # ftrace counts in us: a 0 us handler stays on a log axis, in its first bin
@@ -537,40 +538,36 @@ class HistogramTest(unittest.TestCase):
         point = jxb_trace.distribution([7.0])
         self.assertEqual(jxb_trace.rebin(point, ("linear", 0.0, 10.0), 10)[7], 1)
 
-    def test_axis_and_ruler(self):
+    def test_axis_and_ticks(self):
         d = jxb_trace.distribution(INFERENCE_MS, "ms")
         self.assertEqual(jxb_trace.hist_axis([d]), ("log", 20.0, 200.0))             # 1-2-5 bounds
         self.assertEqual(jxb_trace.hist_axis([d], zero=True)[:2], ("linear", 0.0))
         self.assertEqual(jxb_trace.hist_axis([d], snap=False), ("log", 23.1, 106.3))
-        # labels start at their value; decades first, the set with a unit's 1
-        self.assertEqual(jxb_trace.ruler(("log", 0.01, 1000.0), 24, "ms"), "10µs      1ms      100ms")
-        self.assertEqual(jxb_trace.ruler(("log", 10.0, 200.0), 24, "ms"), "10ms  20ms   50ms 100ms ")
-        self.assertEqual(jxb_trace.ruler(("linear", -0.5, 2.0), 24), "     0        1        2")
-        self.assertEqual(jxb_trace.ruler(("log", 1.0, 1e5), 24, "us").split(), ["1µs", "100µs", "10ms"])
+        self.assertEqual(jxb_trace._hist_ticks(("log", 20.0, 200.0)), [20.0, 50.0, 100.0, 200.0])
+        self.assertEqual(jxb_trace._hist_ticks(("log", 1.0, 1e7)), [10.0 ** e for e in range(8)])   # decades only
+        self.assertEqual(jxb_trace._hist_ticks(("linear", -0.5, 2.0)), [0.0, 1.0, 2.0])
 
-    def test_sparkline_and_ascii(self):
-        self.assertEqual(jxb_trace.sparkline([0, 1, 4, 8, 0]), " ▁▄█ ")
-        self.assertEqual(jxb_trace.sparkline([0.001, 100]), "▁█")        # any value at all shows
-        jxb_trace.UNICODE = False
-        self.assertEqual(jxb_trace.sparkline([0, 1, 4, 8, 0]), " .=@ ")
-        text = "\n".join(jxb_trace.format_hist("bag x", jxb_trace.distribution(INFERENCE_MS, "us")))
-        self.assertTrue(text.isascii())
-        self.assertIn("bag x (us): n 202", text)                    # the unit in ASCII
+    def test_svg(self):
+        d = jxb_trace.distribution(INFERENCE_MS, "ms")
+        svg = jxb_trace.svg_hist([("a", d)])
+        self.assertTrue(svg.startswith("<svg") and svg.endswith("</svg>"))
+        self.assertEqual(sum(float(t.rsplit(": ", 1)[1]) for t in re.findall(r"<title>([^<]*: \d+)</title>", svg)),
+                         202)                                         # every value in a bar
+        for key in ("p50", "p95", "p99", "max"):
+            self.assertRegex(svg, f"<title>[^<]*{key} {re.escape(jxb_trace._num(d[key]))}[^<]*</title>")
+        same = jxb_trace.svg_hist([("a", jxb_trace.distribution([1.0] * 50 + [1.5] * 950))])
+        self.assertIn("p50=p95=p99=max</text>", same)                 # one label for marks at one place
+        self.assertIn(">log axis</text>", svg)
+        two = jxb_trace.svg_hist([("a", d), ("b", None)])             # several: outlines, one is missing
+        self.assertEqual((two.count("<polyline"), two.count("<rect")), (1, 0))
 
-    def test_detail(self):
-        lines = jxb_trace.format_hist("bag /object_detection/inference_time:value",
-                                      jxb_trace.distribution(INFERENCE_MS))
-        self.assertIn("n 202, mean", lines[0])
-        marks = {m: line for line in lines[1:] for m in line.split()[-2:] if m in ("p50", "p95", "p99", "max")}
-        self.assertEqual(set(marks), {"p50", "p95", "p99", "max"})
-        self.assertTrue(marks["max"].lstrip().startswith("["))
-        self.assertIn("106.3]", marks["max"])                          # the last bin, closed
-        self.assertTrue(any(line.strip() == "⋮" for line in lines))    # empty bins between bulk and outliers
-        self.assertLessEqual(len(lines), 1 + 16)
-        d = jxb_trace.distribution(INFERENCE_MS)
-        for key in ("p50", "p95", "p99"):                              # each mark on the bin that holds it
-            lo, hi = map(float, marks[key].split(")")[0].strip(" [").split(", "))
-            self.assertTrue(lo <= d[key] < hi, (key, d[key], lo, hi))
+    def test_page_ascii_terminal(self):
+        jxb_trace.UNICODE = False                                     # the terminal's setting doesn't matter
+        page = jxb_trace.histograms_html("t", ["intro"], ["r"],
+                                         [("kernel irq x", [jxb_trace.distribution([1.0, 5.0, 80.0], "us")], [])])
+        self.assertIn("kernel irq x (µs)", page)
+        self.assertIn("<h2>kernel irq</h2>", page)
+        self.assertFalse(jxb_trace.UNICODE)                           # restored
 
     def test_tails(self):
         series = [(i * 0.2, v) for i, v in enumerate(INFERENCE_MS)]
@@ -660,7 +657,10 @@ class BagTest(unittest.TestCase):
             s = jxb_trace.analyze(d)
             series = jxb_trace.load_samples(d)
             stored = json.loads((d / "summary.json").read_text())
+            page = (d / "histograms.html").read_text()
         name = "bag /object_detection/inference_time:value"
+        self.assertIn(f'data-name="{name}"', page)
+        self.assertIn("outliers: 2 of 202", page)
         self.assertEqual(series[name]["v"], [jxb_trace._sig(v, 6) for v in INFERENCE_MS])   # 6 digits
         self.assertEqual(len(series[name]["t"]), len(INFERENCE_MS))
         self.assertNotIn("_samples", json.dumps(s) + json.dumps(stored))   # only in samples.json.gz
@@ -673,14 +673,11 @@ class BagTest(unittest.TestCase):
                 s = {"trace": "t", "bag": jxb_trace.bag_summary(self.bag(Path(d)))}
             text = jxb_trace.format_summary(s)
             row = next(line for line in text.splitlines() if line.endswith("inference_time:value"))
-            self.assertIn("log", row.split())                         # its own axis, log from min to max
-            self.assertRegex(row, r"23\.1  [█▇▆▅▄▃▂▁ ]{24}  106\.3")   # min, histogram, max
-            full = jxb_trace.format_summary(s, hist=["inference"])
-            self.assertIn("histograms of 1 distribution:", full)
-            self.assertIn("bag /object_detection/inference_time:value: n 202", full)
-            self.assertIn("none matches nothing", jxb_trace.format_summary(s, hist=["nothing"]))
+            self.assertRegex(row, r"23\.1  106\.3  /obj")              # min, max: no histogram in the terminal
+            self.assertFalse(re.search("[▁▂▃▄▅▆▇█]", text))
+            self.assertNotIn("histograms:", text)                      # no directory, no page
             self.assertRegex(text, r"\n  bag /object_detection/inference_time:value: 2 of 202 \(0.99 %\) above")
-            self.assertIn("  outliers: 2 of 202", full)                    # in the detailed histogram too
+            self.assertIn("  histograms: /x/histograms.html", jxb_trace.format_summary({**s, "dir": "/x"}))
         finally:
             jxb_trace.UNICODE = None
 
@@ -709,9 +706,7 @@ class CompareTest(unittest.TestCase):
         self.assertIn("bag /object_detection/inference_time:value\n  recording", text)
         rows = [line for line in lines if line.startswith(("  cuda ", "  trt "))]
         self.assertEqual(len(rows), 4)                                # two distributions x two recordings
-        cuda, trt = rows[0], rows[1]
-        # one axis: TensorRT's bulk lies left of CUDA's
-        self.assertLess(trt.index("█"), cuda.index("█"))
+        self.assertFalse(re.search("[▁▂▃▄▅▆▇█]", text))
         self.assertIn("rate /img (Hz)", text)
         self.assertIn("1 distribution is in one recording only", text)
         only = jxb_trace.format_compare(sums, ["a", "b"], ["inference"])
@@ -740,6 +735,11 @@ class CompareTest(unittest.TestCase):
         # values smaller in almost every pair (its warm-up and late outliers exceed cuda's bulk)
         self.assertRegex(sig, r"p50 -55 % \(-55\.\d to -54\.\d\), p99 -55 % \(.*Cliff's delta -0\.98, p < 0\.001")
         self.assertFalse(any(" vs " in line for line in jxb_trace.format_compare(sums, ["cuda", "trt"])))
+        with tempfile.TemporaryDirectory() as d:
+            page = jxb_trace.write_compare_histograms(Path(d) / "cmp", sums, ["cuda", "trt"], [name], samples)
+            page = page.read_text()
+        self.assertEqual(page.count("<polyline"), 2)                  # one outline per recording, on one axis
+        self.assertIn("trt vs cuda: p50 -55 %", page)
 
     def test_labels(self):
         sums = self.summaries()

@@ -385,6 +385,8 @@ def compare(out: Path, dirs: list[Path], patterns: list[str] | None = None) -> P
                "```"]
         if plot:
             md += ["", f"![distributions]({plot.name})"]
+        if (out / "histograms.html").exists():   # written by `jxb trace compare` on the host
+            md += ["", "Each histogram in detail: [histograms.html](histograms.html)"]
     (out / "compare.md").write_text("\n".join(md) + "\n")
     (out / "compare.json").write_text(json.dumps(rows, indent=2) + "\n")
     print(f"{out}/compare.md")

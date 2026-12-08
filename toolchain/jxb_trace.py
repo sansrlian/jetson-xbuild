@@ -29,6 +29,7 @@ import csv
 import datetime as dt
 import bisect
 import gzip
+import html
 import json
 import math
 import os
@@ -215,7 +216,7 @@ def _save(board, p, a, kind: str, local: Path, remote: str, started: str, wall: 
         meta["runtime_image"] = {k: rt[k] for k in ("image", "layers", "pull", "gpu") if k in rt}
     (local / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     summary = analyze(local)
-    print(to_json(summary) if a.json else format_summary(summary, getattr(a, "hist", None)))
+    print(to_json(summary) if a.json else format_summary(summary))
     J.info(f"trace saved: {local}")
 
 
@@ -552,15 +553,12 @@ def _pct(vals: list[float], p: float) -> float:
 # The histogram spans min..max; its bins are log-spaced when all values are positive and span more than a factor 3
 # (latencies: most short, a long tail), so the bulk keeps its shape next to far outliers. Durations of 0 (below the
 # clock's resolution: ftrace counts in microseconds) don't prevent that: the log bins then start at the smallest
-# positive value, and the zeros count into the first bin. Reports and comparisons re-bin the histogram onto their
-# own axes; percentiles are exact (nearest rank, like _pct).
+# positive value, and the zeros count into the first bin. histograms.html and the comparison's plot re-bin the
+# histogram onto their own axes; percentiles are exact (nearest rank, like _pct).
 HIST_BINS = 64
-HIST_CELLS = 24           # width of the histograms in the report's tables
 PCTS = (("p1", 0.01), ("p50", 0.5), ("p90", 0.9), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999))
-UNICODE: bool | None = None   # block characters; None: if stdout is UTF-8 and JXB_ASCII is unset (jxb_plot: True)
-SPARK = {True: " ▁▂▃▄▅▆▇█", False: " .:-=+*#@"}
+UNICODE: bool | None = None   # µs; None: if stdout is UTF-8 and JXB_ASCII is unset (jxb_plot, histograms.html: True)
 TIME_UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
-EIGHTHS = " ▏▎▍▌▋▊▉█"
 
 
 def _uni() -> bool:
@@ -762,15 +760,6 @@ def rebin(d: dict, axis: tuple[str, float, float], cells: int) -> list[float]:
     return out
 
 
-def sparkline(cells: list[float]) -> str:
-    """One character per cell, its height relative to the fullest cell; any value at all shows."""
-    chars, top = SPARK[_uni()], max(cells, default=0.0)
-    if top <= 0:
-        return " " * len(cells)
-    return "".join(chars[0] if c <= top * 1e-9 else chars[min(8, max(1, math.ceil(8 * c / top - 1e-9)))]
-                   for c in cells)
-
-
 def _unit(unit: str | None) -> str:
     return (unit or "").replace("us", "µs" if _uni() else "us")
 
@@ -783,48 +772,6 @@ def _tick(v: float, unit: str | None) -> str:
             if s >= TIME_UNITS[u] * (1 - 1e-9) or u == "ns":
                 return f"{s / TIME_UNITS[u]:g}{_unit(u)}"
     return f"{v:g}"
-
-
-def ruler(axis: tuple[str, float, float], cells: int, unit: str | None = None) -> str:
-    """Tick labels for a histogram column, each starting at its value (the last one ends at the column's end): on
-    a log axis decades first, then 5s and 2s, as many as fit with a space between; times in the unit that fits.
-    Linear axes keep the plain numbers of the column's unit."""
-    scale, lo, hi = axis
-
-    def place(ticks: list[float], out: list[str] | None = None) -> list[str] | None:
-        """Labels of all ticks added to out, None if one doesn't fit."""
-        out = list(out or " " * cells)
-        for t in ticks:
-            label = _tick(t, unit) if scale == "log" else f"{t:g}"
-            start = max(0, min(round(_pos(t, axis) * cells), cells - len(label)))
-            if len(label) > cells or "".join(out[max(0, start - 1):start + len(label) + 1]).strip():
-                return None
-            out[start:start + len(label)] = label
-        return out
-    if scale == "log":
-        e0, e1 = math.ceil(math.log10(lo) - 1e-9), math.floor(math.log10(hi) + 1e-9)
-        decades = [10.0 ** e for e in range(e0, e1 + 1)]
-        # every decade, else every second or third; the set with a unit's 1 (1 ms, 1 s) first
-        sets = [decades[i::k] for k in (1, 2, 3, 4) for i in sorted(range(k), key=lambda i: not any(
-            (e0 + j) % 3 == 0 for j in range(i, len(decades), k)))]
-        for ts in sets:
-            out = place(ts)
-            if out:
-                if ts is sets[0]:   # room left: the 5s and 2s that fit
-                    for m in (5, 2):
-                        for e in range(e0 - 1, e1 + 1):
-                            if lo * (1 - 1e-9) <= m * 10.0 ** e <= hi * (1 + 1e-9):
-                                out = place([m * 10.0 ** e], out) or out
-                return "".join(out)
-        return " " * cells
-    st = _step(hi - lo)
-    ticks = [k * st for k in range(math.ceil(lo / st - 1e-9), math.floor(hi / st + 1e-9) + 1)]
-    for k in (1, 2, 3, 4, 5):
-        for i in range(k):
-            out = place([0.0 if abs(t) < st * 1e-9 else t for t in ticks[i::k]])
-            if out and (len(ticks[i::k]) > 1 or len(ticks) == 1):
-                return "".join(out)
-    return " " * cells
 
 
 def _num(v, digits: int = 4) -> str:
@@ -849,82 +796,10 @@ def _grid(header: list[str], rows: list[list[str]], align: str) -> list[str]:
     return [line(header)] + [line(r) for r in rows]
 
 
-def dist_table(rows: list[tuple[dict | None, list[str]]], head: list[str], tail_head: list[str],
-               unit: str | None, cells: int = HIST_CELLS, zero: bool = False, align: str | None = None) -> list[str]:
-    """Table rows with a histogram column on one axis for all rows, labelled in the header: (dist, cells before the
-    histogram + cells after it). Rows without a distribution get an empty histogram. align: of the columns before
-    the histogram (default: right)."""
-    axis = hist_axis([d for d, _ in rows], zero=zero) if any(d for d, _ in rows) else None
-    nh = len(head)
-    body = [[*cells_[:nh], sparkline(rebin(d, axis, cells)) if d and axis else " " * cells, *cells_[nh:]]
-            for d, cells_ in rows]
-    header = [*head, ruler(axis, cells, unit) if axis else "", *tail_head]
-    return _grid(header, body, (align or "r" * nh) + "l" * (1 + len(tail_head)))
-
-
-def row_hist(d: dict | None, cells: int = HIST_CELLS, zero: bool = False) -> list[str]:
-    """Histogram of one distribution on its own axis, from min (zero: from 0) to max, and "log" for a log axis: for
-    tables whose rows differ in kind or unit, with min and max in the columns around it."""
-    if not d:
-        return [" " * cells, ""]
-    axis = hist_axis([d], zero=zero, snap=False)
-    return [sparkline(rebin(d, axis, cells)), "log" if axis[0] == "log" else ""]
-
-
-def _hist_head(text: str, cells: int = HIST_CELLS) -> str:
-    return f"{text:^{cells}}"
-
-
-def format_hist(name: str, d: dict, rows: int = 16, width: int = 40) -> list[str]:
-    """A distribution in detail: one line per bin with its range, a bar and its count; the bins holding p50, p95,
-    p99 and max are marked. Bins merge until about `rows` lines remain; runs of empty bins become one line."""
-    u = _uni()
-    unit = f" ({_unit(d.get('unit'))})" if d.get("unit") else ""
-    lines = [f"{name}{unit}: n {d['n']}, mean {_num(d['mean'])}, stdev {_num(d['stdev'])}, min {_num(d['min'])}, "
-             f"p50 {_num(d['p50'])}, p95 {_num(d['p95'])}, p99 {_num(d['p99'])}, max {_num(d['max'])}"
-             + (f"; {d['nonfinite']} NaN/inf left out" if d.get("nonfinite") else "")]
-    if (d.get("tail") or {}).get("outliers"):
-        lines.append(f"  outliers: {_tail_text(d['tail'], d.get('unit'))}")
-    h = d["hist"]
-    counts, edges = list(h["counts"]), hist_edges(h)
-    if len(counts) == 1 or h["hi"] <= h["lo"]:
-        bar = (EIGHTHS[8] if u else "#") * width
-        return lines + [f"    {_num(h['lo'])}  {bar}  {counts[0]}  all values"]
-
-    def layout(c: list[int]) -> list[int | None]:   # bin indices to show, None for a run of empty bins
-        out: list[int | None] = []
-        i = 0
-        while i < len(c):
-            j = i + 1
-            if not c[i]:
-                while j < len(c) and not c[j]:
-                    j += 1
-            out += [None] if j - i > 1 else [i]
-            i = j
-        return out
-    while len(layout(counts)) > rows and len(counts) > 8:
-        counts = [a + b for a, b in zip(counts[::2], counts[1::2])]
-        edges = edges[::2]
-    marks: dict[int, list[str]] = defaultdict(list)
-    for key in ("p50", "p95", "p99", "max"):
-        marks[next((i for i in range(len(counts)) if d[key] < edges[i + 1]), len(counts) - 1)].append(key)
-    digits = 4   # as many as the bins' edges need to differ (rates around 100 Hz: 99.98, 100.02)
-    while digits < 9 and len({_num(e, digits) for e in edges}) < len(edges):
-        digits += 1
-    ranges = [f"[{_num(min(edges[i], d['min']) if i == 0 else edges[i], digits)}, {_num(edges[i + 1], digits)}"
-              + ("]" if i == len(counts) - 1 else ")") for i in range(len(counts))]
-    rw, top, cw = max(map(len, ranges)), max(counts), len(str(max(counts)))
-    for i in layout(counts):
-        if i is None:
-            lines.append(f"    {'⋮' if u else ':':>{rw // 2 + 1}}")
-            continue
-        if u:
-            full, frac = divmod(round(counts[i] / top * width * 8), 8)
-            bar = EIGHTHS[8] * full + (EIGHTHS[frac] if frac else "") or (EIGHTHS[1] if counts[i] else "")
-        else:
-            bar = "#" * round(counts[i] / top * width) or ("." if counts[i] else "")
-        lines.append(f"    {ranges[i]:>{rw}}  {bar:<{width}}  {counts[i]:>{cw}}  {' '.join(marks.get(i, []))}".rstrip())
-    return lines
+def dist_table(rows: list[list[str]], head: list[str], tail_head: list[str], align: str | None = None) -> list[str]:
+    """A table of distributions' statistics: the number columns (head, right-aligned unless align says otherwise),
+    then the names (tail_head, left-aligned). The histograms are in histograms.html (write_histograms)."""
+    return _grid([*head, *tail_head], rows, (align or "r" * len(head)) + "l" * len(tail_head))
 
 
 def _tail_text(t: dict, unit: str | None) -> str:
@@ -955,16 +830,16 @@ def format_tails(s: dict, limit: int = 10) -> list[str]:
              "a series starts with (times: s after its first value)"]
     lines += [f"  {name}: {_tail_text(d['tail'], d.get('unit'))}" for name, d in tails[:limit]]
     if len(tails) > limit:
-        lines.append(f"  ... {len(tails) - limit} more with outliers: --hist shows them all")
+        lines.append(f"  ... {len(tails) - limit} more with outliers: histograms.html shows them all")
     return lines
 
 
 def distributions(s: dict) -> dict[str, dict]:
     """Every distribution of a summary, by a name that stays the same in other recordings of the same stack (for
-    --hist PATTERN and `jxb trace compare`): bag TOPIC:FIELD, rate TOPIC, rate interval TOPIC, ros callback NODE WHAT,
-    ros latency TOPIC, ros timer NODE WHAT, ros publish TOPIC, kernel wakeup (all tasks), kernel wakeup TASK, kernel
-    irq NAME, nsys kernel|nvtx|cuda|osrt NAME. A name that repeats (two callbacks of one node on timers of the same
-    period, two publishers of a topic) gets its callback address, pid or node."""
+    histograms.html and `jxb trace compare --hist PATTERN`): bag TOPIC:FIELD, rate TOPIC, rate interval TOPIC,
+    ros callback NODE WHAT, ros latency TOPIC, ros timer NODE WHAT, ros publish TOPIC, kernel wakeup (all tasks),
+    kernel wakeup TASK, kernel irq NAME, nsys kernel|nvtx|cuda|osrt NAME. A name that repeats (two callbacks of one
+    node on timers of the same period, two publishers of a topic) gets its callback address, pid or node."""
     out: dict[str, dict] = {}
 
     def add(name: str, d: dict | None, ref=None) -> None:
@@ -1004,17 +879,228 @@ def _matches(name: str, patterns: list[str]) -> bool:
     return not patterns or any(p.lower() in name.lower() for p in patterns)
 
 
-def format_hists(s: dict, patterns: list[str]) -> list[str]:
-    """The detailed histograms of a recording's distributions whose name contains one of the patterns (all without)."""
-    every = distributions(s)
-    ds = {k: d for k, d in every.items() if _matches(k, patterns)}
+# ----------------------------------------------------------------------------- histograms.html
+# The histograms are a page of their own, not part of the terminal report: DIR/histograms.html (analyze()) with every
+# distribution of the recording, traces/compare/<name>/histograms.html with the compared ones on one axis each.
+# Inline SVG, no scripts beyond a name filter, nothing loaded from the network: it opens from the disk.
+SVG_W, SVG_H = 680, 170
+SVG_PLOT = (64, 668, 30, 140)   # x0, x1, y0, y1 of the plot area
+SVG_CELLS = 96
+SERIES_COLORS = ("#2f6db5", "#d9822b", "#2e9a5a", "#c2384b", "#7856c2", "#8a6a3b", "#c2559f", "#4f7a8c")
+MARKS = (("p50", "#2e9a5a"), ("p95", "#d9822b"), ("p99", "#c2384b"), ("max", "#777777"))
+
+
+def _hist_ticks(axis: tuple[str, float, float]) -> list[float]:
+    """Tick values of a histogram axis: on a log axis the decades, with 2s and 5s for three decades or fewer."""
+    scale, lo, hi = axis
+    if scale == "log":
+        e0, e1 = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+        ts = [m * 10.0 ** e for e in range(e0, e1 + 1) for m in ((1, 2, 5) if e1 - e0 <= 3 else (1,))]
+        ts = [t for t in ts if lo * (1 - 1e-9) <= t <= hi * (1 + 1e-9)]
+        return ts[::math.ceil(len(ts) / 10)]
+    st = _step(hi - lo)
+    return [0.0 if abs(k * st) < st * 1e-9 else k * st
+            for k in range(math.ceil(lo / st - 1e-9), math.floor(hi / st + 1e-9) + 1)]
+
+
+def svg_hist(series: list[tuple[str, dict | None]]) -> str:
+    """The histogram of one distribution, or of several recordings' on one axis (as shares of their values, so
+    recordings of different length compare), as an SVG: bars with their range and count on hover, p50, p95, p99
+    and max marked; several: one outline per recording, its p50 dashed."""
+    ds = [(k, d) for k, (_, d) in enumerate(series) if d]
+    axis = hist_axis([d for _, d in ds])   # rates too from min to max: a drop to 0 Hz makes min 0
+    x0, x1, y0, y1 = SVG_PLOT
+    one = len(series) == 1
+    unit = next((d.get("unit") for _, d in ds if d.get("unit")), None)
+
+    def x(v: float) -> float:
+        return round(x0 + min(1.0, max(0.0, _pos(v, axis))) * (x1 - x0), 1)
+    scale, lo, hi = axis
+    edges = [lo * (hi / lo) ** (i / SVG_CELLS) if scale == "log" else lo + (hi - lo) * i / SVG_CELLS
+             for i in range(SVG_CELLS + 1)]
+    if one:   # its own bins, exact counts (one bin: all values equal)
+        hh = ds[0][1]["hist"]
+        e = hist_edges(hh) if len(hh["counts"]) > 1 else [hh["lo"], hh["hi"]]
+        bins = list(zip(e, e[1:], hh["counts"]))
+        top = max(hh["counts"]) or 1
+    else:
+        cells = {k: [c / d["n"] for c in rebin(d, axis, SVG_CELLS)] for k, d in ds}
+        top = max((max(c) for c in cells.values()), default=0.0) or 1.0
+    out = [f'<svg viewBox="0 0 {SVG_W} {SVG_H}" role="img">']
+    for t in _hist_ticks(axis):
+        out.append(f'<line class="grid" x1="{x(t)}" x2="{x(t)}" y1="{y0}" y2="{y1}"/>'
+                   f'<text x="{x(t)}" y="{y1 + 15}" text-anchor="{"end" if x(t) > x1 - 20 else "middle"}">'
+                   f'{html.escape(_tick(t, unit))}</text>')
+    out.append(f'<line class="axis" x1="{x0}" x2="{x1}" y1="{y1}" y2="{y1}"/>'
+               f'<text x="{x0 - 6}" y="{y0 + 4}" text-anchor="end">'
+               f'{_num(top) if one else f"{top * 100:.3g} %"}</text>'
+               f'<text x="{x0 - 6}" y="{y1}" text-anchor="end">0</text>'
+               + (f'<text x="{x1}" y="{y1 + 28}" text-anchor="end">log axis</text>' if scale == "log" else ""))
+    h = y1 - y0
+    for k, d in ds:
+        color = SERIES_COLORS[k % len(SERIES_COLORS)]
+        if one:
+            for e, f, c in bins:
+                if c > 0:
+                    bh = max(1.0, c / top * h)
+                    out.append(f'<rect x="{x(e)}" y="{round(y1 - bh, 1)}" '
+                               f'width="{max(1.5, round(x(f) - x(e) - 0.4, 1))}" height="{round(bh, 1)}" '
+                               f'fill="{color}"><title>{_num(e)} to {_num(f)}: {c}</title></rect>')
+        else:
+            pts = [f"{x0},{y1}"]
+            for i, c in enumerate(cells[k]):
+                yy = round(y1 - c / top * h, 1)
+                pts += [f"{x(edges[i])},{yy}", f"{x(edges[i + 1])},{yy}"]
+            out.append(f'<polyline points="{" ".join(pts)} {x1},{y1}" fill="none" stroke="{color}" '
+                       f'stroke-width="1.4"><title>{html.escape(series[k][0])}</title></polyline>')
+        if not one:
+            out.append(f'<line x1="{x(d["p50"])}" x2="{x(d["p50"])}" y1="{y0}" y2="{y1}" stroke="{color}" '
+                       f'stroke-width="1.2" stroke-dasharray="4 3"><title>p50 {_num(d["p50"])}</title></line>')
+            continue
+        # p50, p95, p99, max: marks that coincide share a label (p95=p99=max); labels that would overlap move to
+        # the next row, and the last ones end at their mark when they would leave the picture
+        groups: list[list] = []
+        for key, mc in MARKS:
+            if groups and x(d[key]) - groups[-1][0] < 2:
+                groups[-1][1].append(key)
+            else:
+                groups.append([x(d[key]), [key], mc])
+        ends: list[float] = []
+        for gx, keys, mc in groups:
+            label = "=".join(keys)
+            w = 6.1 * len(label)
+            left = gx - 3 - w if gx + 3 + w > SVG_W else gx + 3
+            row = next((i for i, e in enumerate(ends) if left > e + 4), len(ends))
+            ends[row:row + 1] = [left + w]
+            ty = y0 - 18 + 9 * min(row, 3)
+            title = ", ".join(f"{k} {_num(d[k])}" for k in keys)
+            out.append(f'<line x1="{gx}" x2="{gx}" y1="{ty - 8}" y2="{y1}" stroke="{mc}" stroke-width="1.2" '
+                       f'stroke-dasharray="4 3"><title>{title}</title></line>'
+                       f'<text x="{round(left, 1)}" y="{ty}" fill="{mc}"><title>{title}</title>{label}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _hist_stats(d: dict) -> str:
+    return (f"n {d['n']}, mean {_num(d['mean'])}, stdev {_num(d['stdev'])}, min {_num(d['min'])}, "
+            f"p50 {_num(d['p50'])}, p95 {_num(d['p95'])}, p99 {_num(d['p99'])}, p99.9 {_num(d['p999'])}, "
+            f"max {_num(d['max'])}" + (f"; {d['nonfinite']} NaN/inf left out" if d.get("nonfinite") else ""))
+
+
+HIST_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root {{ --bg: #ffffff; --fg: #1d1f23; --muted: #5d636e; --line: #d5d9e0; --card: #f6f7f9; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --bg: #16181c; --fg: #e3e6eb; --muted: #9aa2ae; --line: #3a3f48; --card: #1f2227; }}
+}}
+body {{ background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; margin: 0 auto;
+       max-width: 760px; padding: 16px; }}
+h1 {{ font-size: 1.3em; margin: 0 0 4px; }} h2 {{ font-size: 1.1em; margin: 28px 0 8px; }}
+h3 {{ font-size: 0.95em; margin: 0 0 4px; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }}
+p, .stats {{ color: var(--muted); margin: 2px 0; }} .stats {{ font-size: 0.85em; }}
+section {{ background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px;
+          margin: 10px 0; }}
+svg {{ width: 100%; height: auto; display: block; margin-top: 6px; }}
+svg text {{ font: 10px ui-monospace, monospace; fill: var(--muted); }}
+svg .grid {{ stroke: var(--line); }} svg .axis {{ stroke: var(--muted); }}
+input {{ width: 100%; box-sizing: border-box; padding: 6px 8px; margin: 12px 0 0; font: inherit;
+        background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; }}
+.key {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }}
+</style></head><body>
+<h1>{title}</h1>
+{intro}
+<input id="filter" type="search" placeholder="filter by name, e.g. inference or ros callback">
+{body}
+<script>
+document.getElementById("filter").addEventListener("input", e => {{
+  const q = e.target.value.toLowerCase();
+  document.querySelectorAll("section").forEach(s => {{ s.hidden = !s.dataset.name.includes(q); }});
+  document.querySelectorAll("h2").forEach(h => {{
+    let n = h.nextElementSibling, any = false;
+    while (n && n.tagName === "SECTION") {{ any ||= !n.hidden; n = n.nextElementSibling; }}
+    h.hidden = !any;
+  }});
+}});
+</script>
+</body></html>
+"""
+
+
+def histograms_html(title: str, intro: list[str], labels: list[str],
+                    panels: list[tuple[str, list[dict | None], list[str]]]) -> str:
+    """A page of histograms, grouped by source (bag, rate, ros callback, ...): per panel (name, each recording's
+    distribution, notes such as the comparison against the first)."""
+    global UNICODE
+    keep_uni, UNICODE = UNICODE, True   # µs in the page whatever the terminal is
+    try:
+        esc = html.escape
+        body, group = [], None
+        many = len(labels) > 1
+        for name, ds, notes in panels:
+            if _group(name) != group:
+                group = _group(name)
+                body.append(f"<h2>{esc(group)}</h2>")
+            unit = next((d.get("unit") for d in ds if d and d.get("unit")), None)
+            rows = []
+            for k, (lb, d) in enumerate(zip(labels, ds)):
+                key = (f'<span class="key" style="background:{SERIES_COLORS[k % len(SERIES_COLORS)]}"></span>'
+                       f"{esc(lb)}: " if many else "")
+                rows.append(f'<div class="stats">{key}{esc(_hist_stats(d)) if d else "not in this recording"}</div>')
+                if d and (d.get("tail") or {}).get("outliers"):
+                    rows.append(f'<div class="stats">{"&nbsp;" * 4 if many else ""}outliers: '
+                                f'{esc(_tail_text(d["tail"], unit))}</div>')
+            rows += [f'<div class="stats">{esc(n)}</div>' for n in notes]
+            body.append(f'<section data-name="{esc(name.lower())}"><h3>{esc(name)}'
+                        f'{f" ({esc(_unit(unit))})" if unit else ""}</h3>{"".join(rows)}'
+                        f'{svg_hist(list(zip(labels, ds)))}</section>')
+        return HIST_PAGE.format(title=esc(title), intro="".join(f"<p>{esc(t)}</p>" for t in intro),
+                                body="\n".join(body))
+    finally:
+        UNICODE = keep_uni
+
+
+def write_histograms(d: Path, s: dict) -> Path | None:
+    """DIR/histograms.html: every distribution of the recording (removed when it has none)."""
+    path = d / "histograms.html"
+    ds = distributions(s)
     if not ds:
-        return [f"histograms: none matches {' '.join(patterns)}; the recording has: "
-                + (", ".join(list(every)[:12]) + (" ..." if len(every) > 12 else "") if every else "none")]
-    lines = [f"histograms of {len(ds)} distribution{'s' if len(ds) > 1 else ''}:"]
-    for name, d in ds.items():
-        lines += [""] + format_hist(name, d)
-    return lines
+        path.unlink(missing_ok=True)
+        return None
+    m = s.get("meta") or {}
+    intro = [f"board {m.get('board') or '?'}, profile {m.get('profile') or '?'}, label {m.get('label') or '-'}; "
+             f"{len(ds)} distributions",
+             "Hover a bar for its range and count. Log axes where the values span more than a factor 3; "
+             "outliers: above Q3 + 3 IQR (rates: seconds below 90 % of the median); warm-up: the outliers a series "
+             "starts with."]
+    path.write_text(histograms_html(f"Histograms: {s['trace']}", intro, [s["trace"]],
+                                    [(name, [x], []) for name, x in ds.items()]))
+    return path
+
+
+def write_compare_histograms(out: Path, sums: list[dict], labels: list[str], names: list[str],
+                             samples: list[dict[str, dict]] | None = None) -> Path:
+    """OUT/histograms.html: the compared distributions (compare_selection), the recordings on one axis each, with
+    each one's difference from the first (significance())."""
+    idx = [distributions(s) for s in sums]
+    panels = []
+    for name in names:
+        ref = (samples or [{}])[0].get(name)
+        notes = []
+        for lb, smp, i in zip(labels[1:], (samples or [])[1:], idx[1:]):
+            sig = significance(ref["v"], smp[name]["v"]) if ref and name in smp else None
+            if sig:
+                notes.append(format_significance(sig, lb, labels[0], (i.get(name) or {}).get("unit")).strip())
+        panels.append((name, [i.get(name) for i in idx], notes))
+    intro = [f"{len(sums)} recordings: " + ", ".join(labels),
+             "Each recording as shares of its values; dashed: its p50. Each against the first: p50 and p99 change "
+             "with 95 % bootstrap intervals, Cliff's delta, Mann-Whitney p (successive values of a run are "
+             "correlated: the intervals are too narrow, p too small)."]
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "histograms.html"
+    path.write_text(histograms_html(f"Histograms: {out.name}", intro, labels, panels))
+    return path
 
 
 def recording_labels(sums: list[dict]) -> list[str]:
@@ -1131,8 +1217,8 @@ def format_compare(sums: list[dict], labels: list[str], patterns: list[str] | No
     (significance())."""
     idx = [distributions(s) for s in sums]
     chosen, rest, single = compare_selection(idx, patterns)
-    lines = [f"distributions of {len(sums)} recordings, one axis per distribution (p50 etc. in its unit; out%: "
-             "outliers, for rates seconds below 90 % of the median):"]
+    lines = [f"distributions of {len(sums)} recordings (p50 etc. in its unit; out%: outliers, for rates seconds "
+             "below 90 % of the median):"]
     if samples:
         lines.append("each against the first: p50 and p99 change with 95 % bootstrap intervals, Cliff's delta "
                      "(-1..+1: how often larger), Mann-Whitney p; successive values of a run are correlated, so the "
@@ -1141,11 +1227,10 @@ def format_compare(sums: list[dict], labels: list[str], patterns: list[str] | No
         ds = [i.get(name) for i in idx]
         unit = next((d.get("unit") for d in ds if d), None)
         lines += ["", name + (f" ({_unit(unit)})" if unit else "")]
-        lines += dist_table([(d, [lb, str(d["n"]) if d else "-", *_stats(d, "mean", "p50", "p95", "p99", "max"),
-                                  _num((d.get("tail") or {}).get("share_pct")) if d else "-"])
+        lines += dist_table([[lb, str(d["n"]) if d else "-", *_stats(d, "mean", "p50", "p95", "p99", "max"),
+                              _num((d.get("tail") or {}).get("share_pct")) if d else "-"]
                              for lb, d in zip(labels, ds)],
-                            ["recording", "n", "mean", "p50", "p95", "p99", "max", "out%"], [], unit,
-                            zero=unit == "Hz", align="lrrrrrrr")
+                            ["recording", "n", "mean", "p50", "p95", "p99", "max", "out%"], [], align="lrrrrrrr")
         ref = (samples or [{}])[0].get(name)
         for lb, smp in zip(labels[1:], (samples or [])[1:]):
             sig = significance(ref["v"], smp[name]["v"]) if ref and name in smp else None
@@ -1887,17 +1972,16 @@ def format_ros(r: dict) -> list[str]:
              f"{r['events']} events" + (f"; !! LTTng discarded {r['discarded_events']} events" if r["discarded_events"]
                                          else "")]
     if r["callbacks"]:
-        lines.append("  callback durations, ms (histogram: log axis, the same for all callbacks)")
-        lines += dist_table([(c["dist"], [_num(c["n"]), *_stats(c["dist"], "mean", "p50", "p95", "p99", "max"),
-                                          _num(c["busy_pct"]), str(c["node"]), str(c["what"])])
-                             for c in r["callbacks"][:15]],
-                            ["n", "mean", "p50", "p95", "p99", "max", "busy%"], ["node", "callback"], "ms")
+        lines.append("  callback durations, ms")
+        lines += dist_table([[_num(c["n"]), *_stats(c["dist"], "mean", "p50", "p95", "p99", "max"),
+                              _num(c["busy_pct"]), str(c["node"]), str(c["what"])] for c in r["callbacks"][:15]],
+                            ["n", "mean", "p50", "p95", "p99", "max", "busy%"], ["node", "callback"])
     shown = [t for t in r["topics"] if t["takes"] or t["publish_hz"]][:20]
     if shown:
         lines.append("  topics: publish rate, transport latency in ms (DDS source timestamp to take)")
-        lines += dist_table([(t["latency"], [_num(t["publish_hz"]), _num(t["takes"]),
-                                             *_stats(t["latency"], "p50", "p95", "p99", "max"), t["topic"]])
-                             for t in shown], ["pub Hz", "takes", "p50", "p95", "p99", "max"], ["topic"], "ms")
+        lines += dist_table([[_num(t["publish_hz"]), _num(t["takes"]),
+                              *_stats(t["latency"], "p50", "p95", "p99", "max"), t["topic"]] for t in shown],
+                            ["pub Hz", "takes", "p50", "p95", "p99", "max"], ["topic"])
     if r.get("timers"):
         lines.append("  timers: intervals between runs, ms (late: > 1.5 periods; missed: periods without a run)")
         lines += jitter_table([(t, [_num(t["period_ms"]), str(t["runs"])], [str(t["node"]), t["what"]])
@@ -1914,13 +1998,11 @@ def format_ros(r: dict) -> list[str]:
 
 def jitter_table(rows: list[tuple[dict, list[str], list[str]]], head: list[str], tail_head: list[str],
                  missed: bool = False) -> list[str]:
-    """Intervals between events (jitter_summary) per row, with a histogram on one log axis for all rows:
-    (jitter, cells before the statistics, cells after the histogram)."""
-    return dist_table([(j["interval"], [*pre, *_stats(j["interval"], "p1", "p50", "p99", "max"), _num(j["jitter_ms"]),
-                                        str(j["late"]), *([str(j["missed"])] if missed else []), *post])
-                       for j, pre, post in rows],
+    """Intervals between events (jitter_summary) per row: (jitter, cells before the statistics, cells after them)."""
+    return dist_table([[*pre, *_stats(j["interval"], "p1", "p50", "p99", "max"), _num(j["jitter_ms"]),
+                        str(j["late"]), *([str(j["missed"])] if missed else []), *post] for j, pre, post in rows],
                       [*head, "p1", "p50", "p99", "max", "stdev", "late", *(["missed"] if missed else [])],
-                      tail_head, "ms")
+                      tail_head)
 
 
 def _stats(d: dict | None, *keys: str) -> list[str]:
@@ -2122,6 +2204,7 @@ def analyze(d: Path) -> dict:
     save_samples(d, {name: x.pop("_samples") for name, x in distributions(s).items() if "_samples" in x})
     s = public(s)
     (d / "summary.json").write_text(to_json(s) + "\n")
+    write_histograms(d, s)
     return s
 
 
@@ -2164,24 +2247,23 @@ def format_kernel(k: dict, live: bool = False) -> str:
                      f"statistics over the last {k['span_s']:.1f} s ({lost['window']}). For all of it: "
                      + (f"--buffer-mb {lost['buffer_mb_needed']}, " if lost.get("buffer_mb_needed") else "--buffer-mb, ")
                      + "fewer events (--events sched) or a shorter --duration")
-    lines.append(f"  tasks by CPU time; wakeup latency (sched_wakeup to running) in {_unit('us')} "
-                 "(histogram: log axis, the same for all rows)")
-    rows = [(k.get("wakeup_us"), ["", "", "", *_stats(k.get("wakeup_us"), "p50", "p95", "p99", "max"), "",
-                                  "(all tasks)"])] if k.get("wakeup_us") else []
-    rows += [(t["wakeup_us"], [f"{t['cpu_pct']:.2f}", str(t["switches"]), str(t["preempted"]),
-                               *_stats(t["wakeup_us"], "p50", "p95", "p99", "max"), str(t["pid"]), t["comm"]])
+    lines.append(f"  tasks by CPU time; wakeup latency (sched_wakeup to running) in {_unit('us')}")
+    rows = [["", "", "", *_stats(k.get("wakeup_us"), "p50", "p95", "p99", "max"), "", "(all tasks)"]
+            ] if k.get("wakeup_us") else []
+    rows += [[f"{t['cpu_pct']:.2f}", str(t["switches"]), str(t["preempted"]),
+              *_stats(t["wakeup_us"], "p50", "p95", "p99", "max"), str(t["pid"]), t["comm"]]
              for t in k["top_tasks"][:12 if live else 15]]
-    lines += dist_table(rows, ["cpu%", "switches", "preempt", "p50", "p95", "p99", "max"], ["pid", "task"], "us")
+    lines += dist_table(rows, ["cpu%", "switches", "preempt", "p50", "p95", "p99", "max"], ["pid", "task"])
     if k["irqs"] and not live:
-        lines.append(f"  IRQ and softirq handlers, durations in {_unit('us')} (histogram: log axis)")
-        lines += dist_table([(i.get("dist"), [f"{i['total_ms']:.3f}", str(i["count"]),
-                                              *_stats(i.get("dist"), "p50", "p99"), _num(i["max_us"]), i["name"]])
-                             for i in k["irqs"]], ["total ms", "count", "p50", "p99", "max"], ["handler"], "us")
+        lines.append(f"  IRQ and softirq handlers, durations in {_unit('us')}")
+        lines += dist_table([[f"{i['total_ms']:.3f}", str(i["count"]), *_stats(i.get("dist"), "p50", "p99"),
+                              _num(i["max_us"]), i["name"]] for i in k["irqs"]],
+                            ["total ms", "count", "p50", "p99", "max"], ["handler"])
     return "\n".join(lines)
 
 
-def format_summary(s: dict, hist: list[str] | None = None) -> str:
-    """The text report of a summary; hist: also the detailed histograms of the distributions that match (all for [])."""
+def format_summary(s: dict) -> str:
+    """The text report of a summary; the histograms are in DIR/histograms.html (write_histograms)."""
     m = s.get("meta", {})
     lines = [f"{s['trace']}  board={m.get('board')} profile={m.get('profile')} rc={m.get('rc')} "
              f"wall={m.get('wall_s')} s", f"  command: {shlex.join(m.get('command') or []) or '-'}"]
@@ -2195,22 +2277,20 @@ def format_summary(s: dict, hist: list[str] | None = None) -> str:
         if g:
             lines.append(f"GPU: {g['kernel_launches']} kernel launches, {g['kernel_time_ms']:.1f} ms kernel time, "
                          f"busy {g['busy_pct']}% of {n['span_s']:.2f} s")
-            lines.append(f"  kernels by GPU time; durations in {_unit('us')} (histogram: log axis)")
-            lines += dist_table([(r.get("dist"), [f"{r['total_ms']:.2f}", f"{r['pct']:.1f}", str(r["count"]),
-                                                  _num(r["avg_us"]), *_stats(r.get("dist"), "p50", "p99"),
-                                                  _num(r["max_us"]), _short_symbol(r["name"], 60)])
+            lines.append(f"  kernels by GPU time; durations in {_unit('us')}")
+            lines += dist_table([[f"{r['total_ms']:.2f}", f"{r['pct']:.1f}", str(r["count"]), _num(r["avg_us"]),
+                                  *_stats(r.get("dist"), "p50", "p99"), _num(r["max_us"]), _short_symbol(r["name"], 60)]
                                  for r in g["top_kernels"][:10]],
-                                ["total ms", "%", "count", "avg", "p50", "p99", "max"], ["kernel"], "us")
+                                ["total ms", "%", "count", "avg", "p50", "p99", "max"], ["kernel"])
         for mc in n.get("memcpy", []):
             lines.append(f"memcpy {mc['kind']}: {mc['count']}x, {mc['mb']:.1f} MB, {mc['total_ms']:.2f} ms")
         for key, title in (("cuda_api", "CUDA API calls"), ("nvtx", "NVTX ranges"), ("os_runtime", "OS runtime calls")):
             if n.get(key):
-                lines.append(f"{title}, durations in {_unit('us')} (histogram: log axis):")
-                lines += dist_table([(r.get("dist"), [f"{r['total_ms']:.2f}", str(r["count"]), _num(r["avg_us"]),
-                                                      *_stats(r.get("dist"), "p50", "p99"), _num(r["max_us"]),
-                                                      _short_symbol(r["name"], 60)])
-                                     for r in n[key][:8]], ["total ms", "count", "avg", "p50", "p99", "max"],
-                                    ["name"], "us")
+                lines.append(f"{title}, durations in {_unit('us')}:")
+                lines += dist_table([[f"{r['total_ms']:.2f}", str(r["count"]), _num(r["avg_us"]),
+                                      *_stats(r.get("dist"), "p50", "p99"), _num(r["max_us"]),
+                                      _short_symbol(r["name"], 60)]
+                                     for r in n[key][:8]], ["total ms", "count", "avg", "p50", "p99", "max"], ["name"])
         if n.get("cpu_samples"):
             lines.append("CPU samples (leaf functions):")
             lines += _table(n["cpu_samples"], [("samples", "samples", "7d"), ("function", "function", "")], 8)
@@ -2268,11 +2348,11 @@ def format_summary(s: dict, hist: list[str] | None = None) -> str:
     if s.get("ros"):
         lines += format_ros(s["ros"])
     if s.get("rates"):
-        lines.append("rates of --rates topics, Hz per second (histogram from 0 to max: drops show on the left)")
-        lines += _grid(["median", "p10", "p90", "min", _hist_head("0 to max"), "max", "reports", "topic"],
+        lines.append("rates of --rates topics, Hz per second")
+        lines += _grid(["median", "p10", "p90", "min", "max", "reports", "topic"],
                        [[_num(r["median_hz"]), _num(r["p10_hz"]), _num(r["p90_hz"]), _num(r["min_hz"]),
-                         row_hist(r.get("dist"), zero=True)[0], _num(r["max_hz"]), str(r["reports"]), topic]
-                        for topic, r in s["rates"].items()], "rrrrlrrl")
+                         _num(r["max_hz"]), str(r["reports"]), topic]
+                        for topic, r in s["rates"].items()], "rrrrrrl")
         probed = [(r["jitter"], [], [topic]) for topic, r in s["rates"].items() if r.get("jitter")]
         if probed:
             lines.append("  message intervals at the probe, ms (they include the probe's own scheduling and bursts of "
@@ -2284,15 +2364,11 @@ def format_summary(s: dict, hist: list[str] | None = None) -> str:
         lines += _table(b["topics"], [("hz", "Hz", "8.2f"), ("messages", "msgs", "7d"), ("topic", "topic", "")],
                         limit=20)
         if b.get("series"):
-            lines.append("  numeric topics: the value, or the latency in ms from header.stamp to recording "
-                         "(histogram from min to max of each)")
-            rows = []
-            for k, v in list(b["series"].items())[:20]:
-                spark, scale = row_hist(v)
-                rows.append([str(v["n"]), *_stats(v, "mean", "p50", "p95", "p99", "min"), spark, _num(v["max"]),
-                             scale, k + (f" ({v['nonfinite']} NaN/inf left out)" if v.get("nonfinite") else "")])
-            lines += _grid(["n", "mean", "p50", "p95", "p99", "min", _hist_head("min to max"), "max", "axis",
-                            "topic:field"], rows, "rrrrrrlrll")
+            lines.append("  numeric topics: the value, or the latency in ms from header.stamp to recording")
+            rows = [[str(v["n"]), *_stats(v, "mean", "p50", "p95", "p99", "min", "max"),
+                     k + (f" ({v['nonfinite']} NaN/inf left out)" if v.get("nonfinite") else "")]
+                    for k, v in list(b["series"].items())[:20]]
+            lines += _grid(["n", "mean", "p50", "p95", "p99", "min", "max", "topic:field"], rows, "rrrrrrrl")
     lines += format_tails(s)
     for name, tail in (s.get("helpers") or {}).items():
         lines.append(f"{name}: {' | '.join(t.strip()[:100] for t in tail)}")
@@ -2302,8 +2378,8 @@ def format_summary(s: dict, hist: list[str] | None = None) -> str:
         lines.append(f"  open {s['dir']}/kernel.ftrace.txt in https://ui.perfetto.dev for the timeline")
     if n and n.get("report"):
         lines.append(f"  Nsight Systems GUI: {s['dir']}/{n['report']}")
-    if hist is not None:
-        lines += [""] + format_hists(s, hist)
+    if s.get("dir") and distributions(s):
+        lines.append(f"  histograms: {s['dir']}/histograms.html (open in a browser)")
     return "\n".join(lines)
 
 
@@ -2322,7 +2398,7 @@ def cmd_report(p, a) -> None:
             J.fail(f"no traces for {target} (see: jxb trace list)")
         d = pool[-1]
     s = analyze(d)
-    print(to_json(s) if a.json else format_summary(s, a.hist))
+    print(to_json(s) if a.json else format_summary(s))
 
 
 def _resolve(target: str | None) -> Path:
@@ -2370,8 +2446,12 @@ def cmd_compare(p, a) -> None:
     """Several recordings side by side (e.g. native vs container, ONNX Runtime vs TensorRT): traces/compare/<name>/."""
     dirs = [_resolve(t) for t in a.targets]
     sums = [analyze(d) for d in dirs]
-    print("\n".join(format_compare(sums, recording_labels(sums), a.hist, [load_samples(d) for d in dirs])))
+    labels, samples = recording_labels(sums), [load_samples(d) for d in dirs]
+    print("\n".join(format_compare(sums, labels, a.hist, samples)))
     out = J.REPO / "traces" / "compare" / (a.name or dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    chosen = compare_selection([distributions(s) for s in sums], a.hist)[0]
+    if chosen:
+        J.info(f"histograms: {write_compare_histograms(out, sums, labels, chosen, samples)} (open in a browser)")
     rc = J.in_container(p, shlex.join(["python3", "/opt/jxb/toolchain/jxb_plot.py", "--compare", str(out),
                                        *(["--hist", *a.hist] if a.hist is not None else []), "--",
                                        *map(str, dirs)]), cwd=str(J.REPO))
@@ -2457,8 +2537,6 @@ def register(sub, jxb) -> None:
     s = ts.add_parser("report", help="analyze a recording: [DIR|BOARD|latest]")
     s.add_argument("target", nargs="?")
     s.add_argument("--json", action="store_true")
-    s.add_argument("--hist", nargs="*", metavar="PATTERN",
-                   help="also the detailed histograms of the distributions whose name contains PATTERN (all without)")
     s.set_defaults(fn=cmd_report)
     s = ts.add_parser("plot", help="plots and report.md for recordings: [DIR|BOARD|latest ...]")
     s.add_argument("targets", nargs="*")

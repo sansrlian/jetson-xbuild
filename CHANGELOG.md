@@ -48,12 +48,13 @@
 - `jxb board check` asks flock whether the measurement lock is held: the holder's note outlives a recording whose
   SSH session was cut, and the lock showed as held when it was free.
 - **Histograms and distributions:** every rate, bag value, callback duration, transport latency, wakeup latency and
-  IRQ or nsys duration is a distribution in `summary.json` (exact p50/p90/p95/p99/p99.9, 64-bin histogram), and the
-  report's tables show it as a small histogram next to the numbers (ASCII when the terminal isn't UTF-8,
-  `JXB_ASCII=1`). `jxb trace report --hist [PATTERN]` and `jxb launch --hist` add detailed histograms with p50, p95,
-  p99 and max marked; `jxb trace compare` prints the recordings' distributions on one axis each (`--hist PATTERN`
-  selects them) and adds `distributions.png`. Rate statistics now also leave out each topic's last report (the
-  partial second of the shutdown); NaN values are left out and counted (F93).
+  IRQ or nsys duration is a distribution in `summary.json` (exact p50/p90/p95/p99/p99.9, 64-bin histogram). The
+  histograms stay out of the terminal: every recording gets `histograms.html` beside `summary.json`, a page for a
+  browser with one chart per distribution (counts on hover, p50, p95, p99 and max marked, a name filter), and the
+  report names it on its last line. `jxb trace compare` prints the recordings' numbers side by side and writes
+  `traces/compare/NAME/histograms.html` with the recordings on one axis each (`--hist PATTERN` selects the
+  distributions) and `distributions.png`. Rate statistics now also leave out each topic's last report (the partial
+  second of the shutdown); NaN values are left out and counted (F93).
 - **Outliers and jitter:** the report lists the series with outliers (above Q3 + 3 IQR; rates: seconds below 90 % of
   the median) with their warm-up, the p99 without it, the worst ones with their times and the longest run.
   `--ros-trace` adds the jitter of every timer (intervals against its period: late runs, periods without a run)
