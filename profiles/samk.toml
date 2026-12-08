@@ -11,7 +11,8 @@
 #
 # The image: the registry no longer serves this digest (`latest` moved on and the old manifest was removed), so it
 # comes from a board or an archive: jxb --profile samk image fetch BOARD --from OTHER_BOARD|FILE. `layers` identifies
-# it on every machine (see image_layers_sh in jxb).
+# it on every machine (see image_layers_sh in jxb). An archive of samx's copy (jxb image export, 2026-12-01):
+# sam-ros2-k0910.tar.zst, 6.7 GB, sha256 e2b0fb6cda1588ace4210d0ba34060a0323ce56a732a78d729a37bfbc4734d0f.
 inherit = "jp721-kilted"
 name = "samk"
 description = "SAM dev container image 2026-09-10 (Kilted, 24.04), devcontainer flags of 7552ca7f, no GPU runtime"

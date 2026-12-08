@@ -299,8 +299,10 @@ Like the Renesas RDK's VS Code tasks/launch configs, but as `jxb` commands first
 - [x] SAM develop (Lyrical) natively on samx with `jp721-lyrical-isaac`: sysroot fixed (F91), all packages build,
       library-path checks (F90) (2026-12-08)
 - [ ] SAM: merge the three deployment fixes (`ekf_core` and `overtaking_library` STATIC, `ORT_CUDA_PLUGIN_PATH`)
-- [ ] Keep an archive of SAM's 2026-09-10 image (`jxb --profile samk image export`) where the team can reach it, or
-      push it to SAM's registry under a permanent tag: the registry dropped its digest
+- [ ] Keep SAM's 2026-09-10 image where the team can reach it, or push it to SAM's registry under a permanent tag
+      (the registry dropped its digest). Archive exported from samx 2026-12-01: `sam-ros2-k0910.tar.zst`, 6.7 GB,
+      sha256 `e2b0fb6cda1588ace4210d0ba34060a0323ce56a732a78d729a37bfbc4734d0f`, layers as in `samk.toml`; for now
+      only in `.work/images/` on the PC it was exported to
 - [x] pstore after the resets: the second reset's records were overwritten by a third (2026-11-11), which shows the
       same memory-cgroup fault as F79 from another path (F85); jxb now notices resets (SSH keepalives, uptime) and
       `jxb board check` reports crashes (2026-11-12)
